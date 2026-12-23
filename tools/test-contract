@@ -29,7 +29,7 @@ def fresh():
     d.CFG.update(CHECKS_DIR=os.path.join(base, "checks.d"), HOOKS_DIR=os.path.join(base, "hooks.d"),
                  STATE_DIR=os.path.join(base, "state"), ARMED_FILE=os.path.join(base, "armed"),
                  PLUGIN_TIMEOUT=3, HOST="testhost")
-    d._hooks_used = 0.0                               # each case is a new run of the daemon
+    d._hooks_used = {}                               # each case is a new run of the daemon
     del logs[:]
     return base
 
@@ -312,12 +312,16 @@ check("no hook time left: hooks are skipped, nothing raises", [rc for _, rc, _ i
 fresh(); d.HOOKS_BUDGET = 0.6; d.CFG["PLUGIN_TIMEOUT"] = 5
 for n in ("10-a", "20-b", "30-c"):
     plugin("hook", n, "sleep 0.4")
-t = time.monotonic(); res = [rc for _, rc, _ in d.run_hooks("resume")] + [rc for _, rc, _ in d.run_hooks("pre-suspend")]
+t = time.monotonic(); res = [rc for _, rc, _ in d.run_hooks("s5-window-open")] + [rc for _, rc, _ in d.run_hooks("s5-final")]
 took = time.monotonic() - t
 check("all hooks in one run share one time budget, across events", (res, took < 0.6 + d.KILL_WAIT + 0.4), ([0, None, None, None, None, None], True))
 fresh(); d.CFG["PLUGIN_TIMEOUT"] = 0.3; d.HOOKS_BUDGET = saved
 plugin("hook", "10-long", "# timeout: 2\nsleep 0.8"); plugin("hook", "20-short", "sleep 0.8"); plugin("hook", "30-typo", "# timeout: lots\nexit 0")
 check("a hook may set its own time limit; a bad header only loses that", [rc for _, rc, _ in d.run_hooks("resume")], [0, None, 0])
+fresh(); d.HOOKS_BUDGET = 0.6; d.CFG["PLUGIN_TIMEOUT"] = 5
+plugin("hook", "10-a", "[ \"$1\" = resume ] && sleep 2; exit 0")
+res = [rc for _, rc, _ in d.run_hooks("resume") + d.run_hooks("s5-window-open") + d.run_hooks("s5-final")]
+check("'resume' hooks have their own time: one that hangs cannot use up a power-off's", res, [None, 0, 0])
 fresh(); d.HOOKS_BUDGET = 0.6; plugin("hook", "10-a", "exit 0")
 r1 = d.run_hooks("s5-window-open"); time.sleep(0.8); r2 = d.run_hooks("s5-final")
 check("...but the daemon's own slow work in between does not use it up", [rc for _, rc, _ in r1 + r2], [0, 0])
@@ -433,7 +437,7 @@ d.CFG.update(BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER
              ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, CLAUDE_WARN_LEAD=600, RESUME_GRACE=900)
 def daemon_run(now, armed, **stamps):
     """One run of main() at `now`; returns the events the hook saw and the commands the daemon issued."""
-    d._hooks_used = 0.0
+    d._hooks_used = {}
     FakeTime.now = now; del FakeSubprocess.ran[:]
     seen = os.path.join(d.CFG["STATE_DIR"], "seen")
     if os.path.exists(seen):
@@ -469,6 +473,42 @@ check("awake too long, armed: resume, the long window, then s5-final and the pow
 recorder()
 check("escalation wake, log-only: hooks are not shown a power-off that will not happen",
       daemon_run(60000.0, False, escalate_pending=60000.0), ([], []))
+
+def noter():
+    fresh()
+    sd = d.CFG["STATE_DIR"]
+    plugin("hook", "50-note", f"""case "$1" in
+  s5-window-open) [ -f {sd}/s5_note ] && echo "open:kept" >> {sd}/seen || echo "open:new" >> {sd}/seen; touch {sd}/s5_note ;;
+  s5-final) [ -f {sd}/s5_note ] && echo "final:kept:${{AUTOSLEEP_WINDOW_AGE:-none}}" >> {sd}/seen || echo "final:lost" >> {sd}/seen ;;
+esac; exit 0""")
+    return os.path.join(sd, "s5_note")
+note = noter()
+got = [daemon_run(60000.0 + 60 * i, True, **({"escalate_pending": 60000.0} if i == 0 else {}))[0] for i in range(3)]
+check("escalation: a hook's s5_* note lasts through the window and is still there for s5-final, which is told the window's age",
+      got, [["open:new"], ["open:kept"], ["open:kept", "final:kept:120"]])
+check("...and is gone once the power-off has been issued", os.path.exists(note), False)
+note = noter()
+got = [daemon_run(70000.0 + 60 * i, True, last_active=50000.0, resumed_at=50000.0)[0] for i in range(11)]
+check("awake too long: the same", (got[0], got[10], os.path.exists(note)), (["open:new"], ["open:kept", "final:kept:600"], False))
+note = noter(); d.CFG["CLAUDE_WARN_LEAD"] = 0
+check("save window switched off: s5-final is not told of a window", daemon_run(70000.0, True, last_active=50000.0, resumed_at=50000.0)[0], ["final:lost"])
+d.CFG["CLAUDE_WARN_LEAD"] = 600
+for label, second in (("the machine is used", dict(busy=True)), ("it is disarmed and the window is not looked at for 15 minutes", dict(gap=900))):
+    note = noter()
+    daemon_run(70000.0, True, last_active=50000.0, resumed_at=50000.0)
+    if "busy" in second:
+        d.is_busy = lambda ignore_claude=False: (True, "someone is here", "")
+        daemon_run(70060.0, True); d.is_busy = lambda ignore_claude=False: (False, "idle", "")
+        check(f"a window ends when {label}: the note goes at once", os.path.exists(note), False)
+        got = daemon_run(70120.0, True, last_active=50000.0)[0]
+    else:
+        got = daemon_run(70000.0 + second["gap"], True)[0]
+    check(f"a window ends when {label}: the next power-off starts with no note from the last", got, ["open:new"])
+note = noter()
+daemon_run(60000.0, True, escalate_pending=60000.0)
+d.is_busy = lambda ignore_claude=False: (True, "someone is here", "")
+daemon_run(60060.0, True); d.is_busy = lambda ignore_claude=False: (False, "idle", "")
+check("escalation: used during the window: the note goes", os.path.exists(note), False)
 
 asked = []                                            # what main() passes to is_busy, and a scripted answer
 answers = []
@@ -520,8 +560,8 @@ doc = open(os.path.join(here, "..", "docs", "CONTRACT.md")).read()
 src = open(os.path.join(here, "..", "autosleepd")).read()
 unit = open(os.path.join(here, "..", "systemd", "server-autosleep.service")).read()
 limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
-check("plug-ins at their slowest leave at least 60 s of the service's time limit for everything else",
-      limit - (2 * (d.CHECKS_BUDGET + d.KILL_WAIT) + d.HOOKS_BUDGET + d.KILL_WAIT) >= 60, True)
+check("plug-ins at their slowest leave at least 55 s of the service's time limit for everything else",
+      limit - (2 * (d.CHECKS_BUDGET + d.KILL_WAIT) + 2 * (d.HOOKS_BUDGET + d.KILL_WAIT)) >= 55, True)
 check("the document names this contract version", f"# Plug-in contract, version {d.CONTRACT_VERSION}\n" in doc, True)
 for ev in d.HOOK_EVENTS:
     check(f"the document lists the event {ev}", f"| `{ev}` |" in doc, True)

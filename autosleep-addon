@@ -21,13 +21,15 @@ files() {  # every file the add-on puts in the config directory, as checks.d/NAM
     done ) ; }
 src() {  # src ADDON FILE -> where the bundled copy of that file is
   if [ -f "$LIB/$1/$2" ]; then echo "$LIB/$1/$2"; else echo "$LIB/$1/$(basename "$2")"; fi; }
-state() {  # on | off | changed (the installed copy differs from the bundled one)
-  local f n=0 same=0
+state() {  # on | off | partial (some of its files are missing) | changed (a copy differs from the bundled one)
+  local f n=0 have=0 diff=0 b
   for f in $(files "$1"); do
     n=$((n+1)); [ -f "$ETC/$f" ] || continue
-    cmp -s "$(src "$1" "$f")" "$ETC/$f" && same=$((same+1)) || { echo changed; return; }
+    have=$((have+1)); b=$(src "$1" "$f")
+    cmp -s "$b" "$ETC/$f" || diff=1
+    [ "$(stat -c %a "$ETC/$f")" = "$(case "$f" in *.py) echo 644 ;; *) echo 755 ;; esac)" ] || diff=1
   done
-  [ "$n" -gt 0 ] && [ "$same" -eq "$n" ] && echo on || echo off
+  if [ "$have" -eq 0 ]; then echo off; elif [ "$have" -lt "$n" ]; then echo partial; elif [ "$diff" -eq 1 ]; then echo changed; else echo on; fi
 }
 known() { case "$1" in ""|*/*|.*) return 1 ;; esac; [ -d "$LIB/$1" ] && [ -n "$(files "$1")" ]; }
 cmd="${1:-list}"; shift || true

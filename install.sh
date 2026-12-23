@@ -120,6 +120,7 @@ LIB="$ROOT/usr/local/lib/server-autosleep"
 install -d "$LIB/addons"
 for d in "$SRC"/addons/*/; do
   n=$(basename "$d")
+  rm -rf "$LIB/addons/$n"          # so a file dropped from a later release does not linger
   for sub in checks.d hooks.d; do
     [ -d "$d$sub" ] || continue
     install -d "$LIB/addons/$n/$sub"
@@ -131,6 +132,10 @@ for d in "$SRC"/addons/*/; do
   echo "  + $n"
 done
 install -m 0755 "$SRC/autosleep-addon" "$ROOT/usr/local/bin/autosleep-addon"
+# An enabled add-on is a COPY in the config directory: say which ones are now behind the bundled files.
+for n in $(AUTOSLEEP_ADDONS_DIR="$LIB/addons" AUTOSLEEP_CONFIG_DIR="$ETC" "$SRC/autosleep-addon" list 2>/dev/null | awk '$2 == "changed" || $2 == "partial" {print $1}'); do
+  echo "  ! add-on '$n' is enabled from an older or edited copy: run 'sudo autosleep-addon enable $n' to update it"
+done
 
 # The Uptime Kuma add-on's helper (Node). Installed either way; it does nothing without kuma.conf.
 install -m 0644 "$SRC/addons/kuma/package.json"     "$LIB/package.json"

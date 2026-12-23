@@ -125,6 +125,7 @@ Extra variables: `AUTOSLEEP_EVENT` (always); `AUTOSLEEP_DETAIL` and `AUTOSLEEP_I
 `pre-suspend` and `s5-final`; `AUTOSLEEP_DETAIL` for `resume`; `AUTOSLEEP_WINDOW_AGE` (seconds
 since this power-off first became due), `AUTOSLEEP_LEAD_SECONDS` (the length of the save window)
 and `AUTOSLEEP_CAN_DELAY` (`1`, or `0` once asking for time is no use) for `s5-window-open`.
+`s5-final` also gets `AUTOSLEEP_WINDOW_AGE` when a save window was held for this power-off.
 
 **The save window.** Before any power-off the daemon waits one save window (`ESCALATE_WARN_LEAD`
 seconds after a sleep, `CLAUDE_WARN_LEAD` when the machine never suspended), with or without
@@ -134,8 +135,9 @@ is no wait and no `s5-window-open` event. A hook that needs to remember somethin
 the daemon removes every `s5_*` file there when the pending power-off ends, whichever way.
 
 **A hook can never stop the machine going down, and can slow it by seconds at most.** Each hook may
-run for `PLUGIN_TIMEOUT` (3) seconds, and all hooks in one run of the daemon, whatever the events,
-share 10 seconds of running time. A hook that fails, hangs or is skipped for lack of time is logged and otherwise
+run for `PLUGIN_TIMEOUT` (3) seconds, and the hooks in one run of the daemon share 10 seconds of running time: 10 for all
+`resume` hooks, and 10 for all the others, so a `resume` hook that keeps failing cannot use up the
+time of the hooks for a power-off. A hook that fails, hangs or is skipped for lack of time is logged and otherwise
 ignored. A hook may set its own limit with a `# timeout: N` line, as a check does;
 the 10 seconds for all hooks still holds. Keep hooks short; for slow work see "Time and background work" above.
 

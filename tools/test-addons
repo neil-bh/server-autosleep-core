@@ -47,7 +47,7 @@ def setup(config_text=""):
     d.CONFIG_DIR = base
     d.CFG.update(CHECKS_DIR=os.path.join(base, "checks.d"), HOOKS_DIR=os.path.join(base, "hooks.d"),
                  STATE_DIR=os.path.join(base, "state"), ARMED_FILE=os.path.join(base, "armed"), PLUGIN_TIMEOUT=3, HOST="testhost")
-    d._hooks_used = 0.0
+    d._hooks_used = {}
     Fake.sessions, Fake.status, Fake.delay = [], 200, 0
     del Fake.posts[:], Fake.auth[:], logs[:]
     return base
@@ -97,7 +97,7 @@ check("homeassistant: sleep and power-off are posted", [(b["state"], b["detail"]
 check("homeassistant: the save-window event posts nothing", (d.run_hooks("s5-window-open")[0][1], len(Fake.posts)), (0, 3))
 Fake.status = 500; d.hooks_resume("awake"); n = len(Fake.posts); Fake.status = 200; d.hooks_resume("awake"); d.hooks_resume("awake")
 check("homeassistant: a failed 'online' post is tried again next cycle until it works", (n, len(Fake.posts)), (4, 5))
-Fake.delay = 4; d._hooks_used = 0.0
+Fake.delay = 4; d._hooks_used = {}
 t = time.monotonic(); rc = d.run_hooks("s5-final", {"AUTOSLEEP_STATE": "off-s5"})[0][1]; took = time.monotonic() - t
 check("homeassistant: a slow endpoint is abandoned in under 3 s and reported as failed", (rc, took < 3.0), (1, True))
 check("homeassistant: the webhook address is never logged", any("hook-id" in l for l in logs), False)
@@ -139,8 +139,8 @@ def claude_setup(config_text="NAME=testbox\nHOLD_CMD=test-hold\n"):
     with open(os.path.join(bindir, "tmux"), "w") as f:       # list-panes prints the panes file; send-keys is recorded
         f.write(f"""#!/bin/sh
 case "$3" in
-  list-panes) cat {base}/panes 2>/dev/null ;;
-  send-keys)  shift 3; printf '%s\\n' "$*" >> {base}/typed ;;
+  list-panes) [ "$2" = "$(cat {base}/hung 2>/dev/null)" ] && sleep 20; [ "$2" = "{base}/tmux-1/default" ] && cat {base}/panes 2>/dev/null ;;
+  send-keys)  [ -f {base}/slow ] && sleep "$(cat {base}/slow)"; shift 3; printf '%s\\n' "$*" >> {base}/typed ;;
 esac
 """)
     os.chmod(os.path.join(bindir, "tmux"), 0o755)
@@ -157,19 +157,21 @@ def typed(base):
     if os.path.exists(path):
         for line in open(path).read().splitlines():
             pane = line.split()[1]
-            out.append((pane, "enter" if line.endswith(" Enter") else "final" if "POWERING OFF to S5" in line else "warn" if "about to POWER OFF" in line else "?"))
+            out.append((pane, "final" if "POWERING OFF to S5" in line else "warn" if "about to POWER OFF" in line else "?"))
+            if line.endswith(f"; send-keys -t {pane} Enter"):
+                out.append((pane, "enter"))
         os.remove(path)
     return out
 both = lambda kind, *ids: [x for i in ids for x in ((f"%{i}", kind), (f"%{i}", "enter"))]
 def cycle(now, lead):
-    d._hooks_used = 0.0
+    d._hooks_used = {}
     return d.s5_ready(now, lead)
 
 base = claude_setup(); panes(base, 1, 2)
 check("claude: first cycle of a pending power-off: every session is warned, and it waits", (cycle(1000.0, 120), typed(base)), (False, both("warn", 1, 2)))
 text = open(os.path.join(base, "typed")).read() if os.path.exists(os.path.join(base, "typed")) else ""
 check("claude: nothing more is typed while the same sessions wait", (cycle(1060.0, 120), typed(base)), (False, []))
-d._hooks_used = 0.0
+d._hooks_used = {}
 check("claude: window over: the power-off may go ahead", cycle(1120.0, 120), True)
 d.hooks_going_down("s5-final", "off-s5", "cold boot", 9000)
 check("claude: ...and every session gets the final message", typed(base), both("final", 1, 2))
@@ -179,11 +181,11 @@ cycle(1000.0, 120)
 want = ("-t %1 -l [testbox] This box (testhost) is about to POWER OFF to S5 (full cold boot) in about 2 min to save power — it has been idle. "
         "SAVE your working state to memory NOW: write the key state and next steps to your memory dir plus a MEMORY.md pointer, so you can "
         "resume cleanly after the cold boot. If you need MORE time — a large save, or active work that must keep the box up — run "
-        "`sudo test-hold on <hours>` to cancel this poweroff. Wake after poweroff is via Wake-on-LAN; tmux restarts fresh.")
+        "`sudo test-hold on <hours>` to cancel this poweroff. Wake after poweroff is via Wake-on-LAN; tmux restarts fresh. ; send-keys -t %1 Enter")
 check("claude: the warning text, with the configured name, host and hold command", open(os.path.join(base, "typed")).read().splitlines()[0], want)
 typed(base); panes(base, 1, 3)
 check("claude: a session that appears during the window: all are warned again and the window restarts",
-      (cycle(1060.0, 120), typed(base), d.read_ts(d._s5_until_file())), (False, both("warn", 1, 3), 1180.0))
+      (cycle(1060.0, 120), typed(base), d.read_ts(d._s5_until_file())), (False, both("warn", 3, 1), 1180.0))
 check("claude: ...so the newcomer gets a full window", [cycle(1120.0, 120), cycle(1180.0, 120)], [False, True])
 panes(base)
 d.hooks_going_down("s5-final", "off-s5", "cold boot", 9000)
@@ -223,6 +225,47 @@ for sub in ("checks.d", "hooks.d"):
 check("claude: library missing: the hook fails, the window is still held", [cycle(1000.0, 120), cycle(1060.0, 120), cycle(1120.0, 120)], [False, False, True])
 check("claude: ...and both checks fail open", checks()[:2], (None, {"claude": "ERR(exit 2)", "sess": "ERR(exit 2)"}))
 
+base = claude_setup(); panes(base, *range(1, 21))
+with open(os.path.join(base, "slow"), "w") as f:
+    f.write("0.45")                                   # a slow tmux: about 9 s to type to 20 sessions, against 4 s a cycle
+seen, answers = [], []
+for i in range(8):
+    answers.append(cycle(1000.0 + 60 * i, 120)); seen.append([p_ for p_, k in typed(base) if k == "warn"])
+    if answers[-1]:
+        break
+flat = [p_ for c_ in seen for p_ in c_]
+check("claude: slow tmux, 20 sessions: every one is warned, over several cycles", sorted(set(flat)) == sorted(f"%{i}" for i in range(1, 21)) and len(seen[0]) < 20, True)
+check("claude: ...none of them twice", len(flat), 20)
+check("claude: ...it stops typing by itself after about 4 s, well inside the 6 s it is allowed", 6 <= len(seen[0]) <= 10, True)
+last = max(i for i, c_ in enumerate(seen) if c_)
+check("claude: ...and the power-off waits a full window after the last one was warned", (answers[last + 1], answers[last + 2]), (False, True))
+os.remove(os.path.join(base, "slow"))
+d._hooks_used = {}; d.hooks_going_down("s5-final", "off-s5", "cold boot", 9000)
+check("claude: ...then all 20 get the final message", len([1 for _, k in typed(base) if k == "final"]), 20)
+
+base = claude_setup(); panes(base, 1, 2)
+tdir2 = os.path.join(base, "tmux-2"); os.mkdir(tdir2)
+sk = socketlib.socket(socketlib.AF_UNIX); sk.bind(os.path.join(tdir2, "default")); socks.append(sk)
+with open(os.path.join(base, "hung"), "w") as f:
+    f.write(os.path.join(tdir2, "default"))
+t = time.monotonic(); got = (cycle(1000.0, 120), typed(base)); took = time.monotonic() - t
+check("claude: one tmux server that hangs costs a second, and the sessions on the other are still warned", (got, took < 3), ((False, both("warn", 1, 2)), True))
+claude_home(base, 3600) if False else None
+t = time.monotonic(); why, sig, _ = checks(); took = time.monotonic() - t
+check("claude: ...and the first check still answers inside its time", (sig["claude"].startswith("ERR"), took < 3), (False, True))
+
+base = claude_setup(); panes(base, 1)
+cycle(1000.0, 120); typed(base)
+check("claude: a pending power-off that lapsed (not looked at for 15 minutes) leaves no note behind: the next one warns afresh",
+      (cycle(1900.0, 120), typed(base)), (False, both("warn", 1)))
+
+base = claude_setup(); panes(base, 1)
+plugin_path = os.path.join(base, "hooks.d", "05-down"); open(plugin_path, "w").write("#!/bin/sh\n[ \"$1\" = resume ] && sleep 30\nexit 0\n"); os.chmod(plugin_path, 0o755)
+saved_b, d.HOOKS_BUDGET = d.HOOKS_BUDGET, 1.0
+d._hooks_used = {}; d.hooks_resume("awake")
+check("claude: a 'resume' hook that hangs does not use up the warning's time", (d.s5_ready(1000.0, 120), typed(base)), (False, both("warn", 1)))
+d.HOOKS_BUDGET = saved_b
+
 # ---------------------------------------------------------------- claude: the two checks
 def claude_home(base, age):
     h = os.path.join(base, "home"); a = os.path.join(h, ".local/state/claude-activity")
@@ -259,6 +302,9 @@ check("autosleep-addon list", run("list"), (0, ["claude", "off", "homeassistant"
 with open(os.path.join(base, "hooks.d", "50-kuma"), "a") as f:
     f.write("# edited\n")
 check("...shows a copy that no longer matches the bundled one", run("list")[1][6:], ["kuma", "changed"])
+run("enable", "kuma", "claude"); os.chmod(os.path.join(base, "hooks.d", "50-kuma"), 0o644); os.remove(os.path.join(base, "checks.d", "61-sess"))
+check("...one switched off with chmod -x, and one with a file missing", run("list")[1], ["claude", "partial", "homeassistant", "on", "jellyfin", "off", "kuma", "changed"])
+run("disable", "claude")
 check("disable removes it", (run("disable", "kuma")[1], os.listdir(os.path.join(base, "hooks.d"))), (["kuma:", "off"], ["40-homeassistant"]))
 check("an unknown name changes nothing", (run("enable", "homeassistant", "../x")[0], run("enable", "nope")[0]), (1, 1))
 

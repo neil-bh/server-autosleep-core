@@ -89,7 +89,7 @@ def claude_panes():
         try:
             out = subprocess.run(["tmux", "-S", sock, "list-panes", "-a", "-F",
                                   "#{pane_id}\t#{pane_current_command}"],
-                                 capture_output=True, text=True, timeout=5).stdout
+                                 capture_output=True, text=True, timeout=1).stdout
         except Exception as e:
             log(f"[S5] claude-pane scan failed for {sock} ({e!r})")
             continue
@@ -164,7 +164,7 @@ def claude_active_count(idle_thresh):
             sock, pane_id = token.split("\t", 1)
             cwd = subprocess.run(
                 ["tmux", "-S", sock, "display-message", "-p", "-t", pane_id, "#{pane_current_path}"],
-                capture_output=True, text=True, timeout=5,
+                capture_output=True, text=True, timeout=1,
             ).stdout.strip()
             if not cwd:
                 continue
@@ -306,49 +306,55 @@ def messages(lead):
              "poweroff. Wake after poweroff is via Wake-on-LAN; tmux restarts fresh.")
     return warning, final
 
-def warn(panes, msg):
+TYPE_FOR = 4.0   # s. The hook stops typing after this and carries on next cycle; the daemon kills it at 6.
+
+def warn(panes, msg, deadline, done=None):
     """Type msg into each pane and press Enter, on that pane's own tmux server (-S: root cannot
-    reach a user's server otherwise). Sent literally (send-keys -l). Never raises. -> how many."""
-    n = 0
-    for tok in sorted(panes):
+    reach a user's server otherwise). Sent literally (send-keys -l), one tmux call a pane, each
+    given 1 s. Stops at `deadline` (time.monotonic). Calls done(pane) after each one typed.
+    Never raises. -> the panes it did not get to."""
+    left = list(panes)
+    while left and time.monotonic() < deadline:
+        tok = left.pop(0)
         sock, _, pane = tok.partition("\t")
-        if not pane:
-            continue
-        try:
-            subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "-l", msg], check=False, timeout=1,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "Enter"], check=False, timeout=1,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            n += 1
-        except Exception:
-            pass
-    return n
+        if pane:
+            try:
+                subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "-l", msg, ";", "send-keys", "-t", pane, "Enter"],
+                               check=False, timeout=1, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except Exception:
+                pass                                 # a stuck server: it had its second; the pane still counts as tried
+        if done:
+            done(tok)
+    return left
 
-def _warned_file(): return os.path.join(STATE_DIR, "s5_claude_panes")   # s5_*: the daemon removes it when the window ends
+def _note_file(): return os.path.join(STATE_DIR, "s5_claude_panes")   # s5_*: the daemon removes it when the pending power-off ends
 
-def _read_warned():
-    """The panes warned in this window, or None if none has been (or the note is unreadable)."""
+def _read_note():
+    """{"warned": [...], "pending": [...]} for this window, or None if there is no usable note."""
     try:
-        return set(json.loads(open(_warned_file()).read()))
+        n = json.loads(open(_note_file()).read())
+        return {"warned": set(n["warned"]), "pending": [p for p in n["pending"] if isinstance(p, str)]}
     except Exception:
         return None
 
-def _write_warned(panes):
-    tmp = _warned_file() + ".tmp"
+def _write_note(note):
+    tmp = _note_file() + ".tmp"
     with open(tmp, "w") as f:
-        f.write(json.dumps(sorted(panes)))
-    os.replace(tmp, _warned_file())
+        f.write(json.dumps({"warned": sorted(note["warned"]), "pending": note["pending"]}))
+    os.replace(tmp, _note_file())
 
 def hook(event):
     """The hooks.d entry point. So that no session is powered off un-warned:
       * the first time a pending power-off is shown ('s5-window-open'), warn EVERY session;
       * on later cycles, a session not yet warned (it started during the window, or was missed)
-        gets the warning, everyone else gets it again, and the daemon is asked ('delay') to
-        start a full window from now, unless it has said the cap is reached;
-      * 's5-final': one last "it is happening now" message to every session, but only if a
-        window was held (with the window switched off nothing was promised, so nothing is said).
-    The note of who was warned is written only after the typing, so a run that is cut short
-    warns again next cycle."""
+        gets the warning first, then everyone else gets it again, and the daemon is asked
+        ('delay') to start a full window from now, unless it has said the cap is reached;
+      * typing stops after TYPE_FOR seconds. Who has been typed to is noted pane by pane, so the
+        next cycle carries on with the rest (nobody is typed to twice for it) and asks for a
+        full window from then;
+      * 's5-final': one last "it is happening now" message to every session, whenever a save
+        window was held (with the window switched off nothing was promised, so nothing is said)."""
+    t0 = time.monotonic()
     load_config()
     if event == "s5-window-open":
         try:
@@ -358,29 +364,43 @@ def hook(event):
         if lead <= 0:
             return 0
         can_delay = os.environ.get("AUTOSLEEP_CAN_DELAY", "1") != "0"
+        first = os.environ.get("AUTOSLEEP_WINDOW_AGE", "0") == "0"
         panes = set(claude_panes())
-        warned = _read_warned()
-        if warned is None:
-            n = warn(panes, messages(lead)[0])
-            _write_warned(panes)
-            log(f"[S5] warned {n} Claude session(s) to save before poweroff (window >={lead}s)")
-            if os.environ.get("AUTOSLEEP_WINDOW_AGE", "0") != "0" and can_delay:
-                print("delay")                       # the window was already running: give them a full one
-            return 0
-        new = panes - warned
-        if new and can_delay:
-            warn(panes, messages(lead)[0])           # the new one, and a reminder to the rest
-            _write_warned(warned | panes)
+        note = _read_note()
+        ask = False
+        if note is None:                             # nobody warned yet in this window (or the note was lost)
+            note = {"warned": set(), "pending": sorted(panes)}
+            ask = not first                          # the window was already running: they need a full one
+            log(f"[S5] warning {len(panes)} Claude session(s) to save before poweroff (window >={lead}s)")
+        elif note["pending"]:                        # last cycle ran out of time: carry on
+            note["pending"] = [p for p in note["pending"] if p in panes]
+            ask = True
+        else:
+            new = panes - note["warned"]
+            if new and can_delay:                    # the newcomers first, then a reminder to the rest
+                note["pending"] = sorted(new) + sorted(panes - new)
+                ask = True
+                log(f"[S5] {len(new)} new Claude session(s) appeared: warning all, asking for a fresh save window (>={lead}s)")
+        if note["pending"]:
+            _write_note(note)
+            def done(tok):
+                note["pending"].remove(tok); note["warned"].add(tok); _write_note(note)
+            rest = warn(list(note["pending"]), messages(lead)[0], t0 + TYPE_FOR, done)
+            if rest:
+                ask = True
+                log(f"[S5] out of time with {len(rest)} Claude session(s) still to warn: carrying on next cycle")
+        else:
+            _write_note(note)
+        if ask and can_delay:
             print("delay")
-            log(f"[S5] {len(new)} new Claude session(s) appeared: warned, asked for a fresh save window (>={lead}s)")
         return 0
     if event == "s5-final":
-        if _read_warned() is None:
-            return 0
-        panes = claude_panes()
+        if "AUTOSLEEP_WINDOW_AGE" not in os.environ:
+            return 0                                 # no save window was held: nothing was promised
+        panes = sorted(claude_panes())
         if panes:
-            n = warn(panes, messages(0)[1])
-            log(f"[S5] re-warned {n} Claude session(s) on the poweroff cycle (final save nudge)")
+            rest = warn(panes, messages(0)[1], t0 + TYPE_FOR)
+            log(f"[S5] re-warned {len(panes) - len(rest)} of {len(panes)} Claude session(s) on the poweroff cycle (final save nudge)")
         return 0
     return 0
 
