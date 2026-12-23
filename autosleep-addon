@@ -1,0 +1,44 @@
+#!/bin/bash
+# autosleep-addon — turn the bundled add-ons on and off.
+#   autosleep-addon list              what is bundled, and which are on
+#   autosleep-addon enable  NAME...   copy the add-on's checks and hooks into the config directory
+#   autosleep-addon disable NAME...   remove them again
+# An add-on is a folder under /usr/local/lib/server-autosleep/addons with checks.d/ and/or hooks.d/.
+# Enabling COPIES the files (the daemon refuses symbolic links); run 'enable' again after an upgrade.
+# Each add-on's own settings are described in its README.md there.
+set -u
+LIB="${AUTOSLEEP_ADDONS_DIR:-/usr/local/lib/server-autosleep/addons}"
+ETC="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
+die() { echo "autosleep-addon: $*" >&2; exit 1; }
+files() { ( cd "$LIB/$1" 2>/dev/null && find checks.d hooks.d -maxdepth 1 -type f 2>/dev/null | sort ); }
+state() {  # on | off | changed (the installed copy differs from the bundled one)
+  local f n=0 same=0
+  for f in $(files "$1"); do
+    n=$((n+1)); [ -f "$ETC/$f" ] || continue
+    cmp -s "$LIB/$1/$f" "$ETC/$f" && same=$((same+1)) || { echo changed; return; }
+  done
+  [ "$n" -gt 0 ] && [ "$same" -eq "$n" ] && echo on || echo off
+}
+known() { case "$1" in ""|*/*|.*) return 1 ;; esac; [ -n "$(files "$1")" ]; }
+cmd="${1:-list}"; shift || true
+case "$cmd" in
+  list)
+    for d in "$LIB"/*/; do
+      n=$(basename "$d"); known "$n" || continue
+      printf '%-16s %s\n' "$n" "$(state "$n")"
+    done ;;
+  enable|disable)
+    [ $# -gt 0 ] || die "name an add-on (see: autosleep-addon list)"
+    for n in "$@"; do known "$n" || die "no add-on called '$n' in $LIB"; done
+    for n in "$@"; do
+      for f in $(files "$n"); do
+        if [ "$cmd" = enable ]; then
+          install -d -m 0755 "$ETC/$(dirname "$f")" && install -m 0755 "$LIB/$n/$f" "$ETC/$f" || die "could not write $ETC/$f"
+        else
+          rm -f "$ETC/$f" || die "could not remove $ETC/$f"
+        fi
+      done
+      echo "$n: $(state "$n")"
+    done ;;
+  *) die "usage: autosleep-addon list | enable NAME... | disable NAME..." ;;
+esac

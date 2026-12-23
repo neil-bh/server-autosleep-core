@@ -64,7 +64,7 @@ SAFETY MODEL
   is suppressed via `systemctl --no-wall poweroff`.
 """
 
-import json, os, re, time, subprocess, syslog, hmac, hashlib, base64, threading, urllib.request, glob, stat, datetime
+import json, os, re, time, subprocess, syslog, glob, stat, datetime
 import pwd, socket
 
 # Where the config file, the 'armed' flag and the add-on credential files live. The environment
@@ -119,16 +119,11 @@ CFG = {
                                 # to every logged-in terminal right before suspend/poweroff, and log the same
                                 # text to the journal (greppable history). 0 == disabled. systemd's own generic
                                 # poweroff wall is suppressed (--no-wall) so only this descriptive one shows.
-    "HA_STATE_WEBHOOK": "",     # HA webhook URL to POST power-state transitions to; "" == disabled
     "NIC": "",                  # wake-on-LAN interface; written by the installer, read by the sleep hook
     "NAME": "server-autosleep", # the tag in square brackets at the start of the message typed into Claude sessions
-    "HOST": "",                 # this machine's name in messages and the Home Assistant push; "" == its hostname
+    "HOST": "",                 # this machine's name in messages and what add-ons are told; "" == its hostname
     "SERVICE_TITLE": "Server Auto Sleep",   # the name in square brackets at the start of a wall broadcast
     "HOLD_CMD": "autosleep-hold",           # the hold command the messages tell people to run
-    "JELLYFIN_URL": "http://127.0.0.1:8096",           # Jellyfin base URL; an active playback session
-    "JELLYFIN_KEY_FILE": os.path.join(CONFIG_DIR, "jellyfin.key"),  # mode-600 file with a Jellyfin API key. Absent/
-                                                       # empty == media check OFF. Present == a playing (or
-                                                       # paused-but-loaded) Jellyfin session keeps the box awake.
     "CHECKS_DIR": os.path.join(CONFIG_DIR, "checks.d"),   # plug-in busy checks (docs/CONTRACT.md)
     "HOOKS_DIR": os.path.join(CONFIG_DIR, "hooks.d"),     # plug-in hooks (docs/CONTRACT.md)
     "PLUGIN_TIMEOUT": 3,        # s a check or hook may run before it is killed (a check's header can change its own)
@@ -191,137 +186,7 @@ def arm_rtc(secs):
     subprocess.run(["/usr/sbin/rtcwake", "-m", "no", "-s", str(int(secs))],
                    check=False, timeout=15)
 
-# ---- Uptime Kuma suppression (monitors of services on this box) -------------
-KUMA_CONF = os.path.join(CONFIG_DIR, "kuma.conf")  # mode-600 creds; absent -> feature dark
-KUMA_HELPER = "/usr/local/bin/autosleep-kuma-suppress"
-
-def notify_kuma(state, now):
-    """Pause the Uptime Kuma monitors of services on this box when it goes down
-    (asleep-s3 / off-s5) and resume them when it returns (online), so they don't
-    false-alarm every idle cycle. Same discipline as notify_ha: never raises (the
-    caller also wraps it), hard-capped subprocess, deduped via /run/server-autosleep/
-    kuma_last, and completely dark unless KUMA_CONF exists. The dedup stamp only
-    advances on a CONFIRMED apply (helper rc 0), so a transient Kuma outage
-    self-heals on the next awake cycle instead of leaving a monitor stuck paused."""
-    if not os.path.exists(KUMA_CONF):
-        return                                   # not configured -> dark, no subprocess
-    if state == "online":
-        want, act = "active", "resume"
-    elif state in ("asleep-s3", "off-s5"):
-        want, act = "paused", "pause"
-    else:
-        return
-    last_f = os.path.join(CFG["STATE_DIR"], "kuma_last")
-    try:
-        if open(last_f).read().strip() == want:
-            return                               # already in the desired state -> skip
-    except Exception:
-        pass
-    try:
-        r = subprocess.run([KUMA_HELPER, act], check=False, timeout=15,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-        applied = (r.returncode == 0)            # 0 = applied/benign; 3 = couldn't act; 1 = partial
-        if r.stderr:
-            log(f"kuma {act}: " + r.stderr.decode(errors="replace").strip().replace("\n", " | "))
-    except Exception as e:
-        applied = False
-        log(f"kuma {act} failed (non-fatal): {type(e).__name__}")
-    if applied:
-        try:
-            tmp = last_f + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(want)
-            os.replace(tmp, last_f)
-        except Exception:
-            pass
-
-
-def notify_ha(state, detail, now):
-    """Best-effort push of the box's *intended* power state to Home Assistant, so the
-    dashboard can tell S3 (instant WoL resume) from S5 (cold boot) — a ping probe alone
-    cannot, both are unreachable. Fired right BEFORE the power action.
-
-    Hard requirements (this runs on the suspend/poweroff critical path):
-      * NEVER raises (any failure is swallowed + logged non-fatal).
-      * NEVER blocks more than ~3 s, whatever the endpoint does. The POST runs in a
-        daemon thread joined with a HARD 3 s wall-clock cap; a slow/dripping/misdirected
-        HA is simply abandoned (a daemon thread dies with this oneshot process).
-        urlopen's own `timeout=` is per-socket-op, NOT total — so the join() is the real
-        bound — and the body is read with a small length cap so a hostile/wrong endpoint
-        cannot balloon RAM. Belt: server-autosleep.service has TimeoutStartSec to SIGKILL a
-        stuck run, and the RTC dead-man alarm is already armed before the pre-suspend push.
-      * No-op unless HA_STATE_WEBHOOK is set (feature stays dark until configured).
-      * Dedup'd via /run/server-autosleep/ha_last so an awake box doesn't re-POST 'online' every
-        5-min cycle — only an actual state change POSTs. ha_last advances only on a
-        confirmed POST, so a transient HA outage self-heals on the next awake cycle.
-    """
-    # Drive the Uptime Kuma monitors of this box's services off the same transitions (guarded so
-    # a Kuma hiccup can never break this suspend/poweroff critical-path function).
-    try:
-        notify_kuma(state, now)
-    except Exception:
-        pass
-
-    url = CFG["HA_STATE_WEBHOOK"]
-    if not url:
-        return
-    last_f = os.path.join(CFG["STATE_DIR"], "ha_last")
-    try:
-        if open(last_f).read().strip() == state:
-            return                        # unchanged -> skip (matters only for periodic 'online')
-    except Exception:
-        pass                              # no/garbled stamp -> treat as changed, POST
-
-    res = {"ok": False, "err": None}
-    def _post():
-        try:
-            data = json.dumps({"state": state, "detail": detail, "ts": int(now),
-                               "host": CFG["HOST"] or socket.gethostname()}).encode()
-            req = urllib.request.Request(url, data=data, method="POST",
-                                         headers={"Content-Type": "application/json"})
-            resp = urllib.request.urlopen(req, timeout=2)
-            resp.read(256)                # bounded: the POST is delivered once urlopen returns;
-            resp.close()                  # never drain an arbitrary body (RAM + time vector)
-            res["ok"] = True
-        except Exception as e:
-            res["err"] = type(e).__name__  # class name only — never log the webhook URL
-
-    t = threading.Thread(target=_post, daemon=True)
-    t.start()
-    t.join(3)                             # HARD total wall-clock cap; abandon a slow thread
-    if res["ok"]:
-        try:
-            tmp = last_f + ".tmp"
-            with open(tmp, "w") as f:
-                f.write(state)
-            os.replace(tmp, last_f)       # advance the dedup stamp only on a confirmed POST
-        except Exception:
-            pass
-    elif t.is_alive():
-        log("HA notify abandoned (>3s slow endpoint, non-fatal)")
-    elif res["err"]:
-        log(f"HA notify failed (non-fatal): {res['err']}")
-
 # ---- "in use" signals -------------------------------------------------------
-
-def media_streaming():
-    """(streaming:bool, detail:str). True if Jellyfin has a session with something LOADED to play —
-    playing or paused (a paused viewer resumes, and a mid-stream S3/S5 would break them). Queries
-    /Sessions with the API key in JELLYFIN_KEY_FILE, re-read each call so rotating the key needs no
-    restart. No key / empty file -> feature OFF, returns (False, 'off') with no HTTP call. RAISES on
-    transport/HTTP/parse error so is_busy() can fail OPEN: a down/unreachable Jellyfin has no stream,
-    so it must never *block* sleep (this is a bonus 'keep awake' signal, not a safety rail)."""
-    try:
-        key = open(CFG["JELLYFIN_KEY_FILE"]).read().strip()
-    except OSError:
-        key = ""
-    if not key:
-        return False, "off"
-    req = urllib.request.Request(CFG["JELLYFIN_URL"].rstrip("/") + "/Sessions",
-                                 headers={"Authorization": f'MediaBrowser Token="{key}"'})
-    data = json.load(urllib.request.urlopen(req, timeout=5))
-    playing = sum(1 for s in data if s.get("NowPlayingItem"))
-    return playing > 0, f"{playing} playing"
 
 def _ssh_state_file(): return os.path.join(CFG["STATE_DIR"], "ssh_activity")
 
@@ -491,7 +356,7 @@ KILL_WAIT = 0.5        # s to wait for a killed plug-in to go; the budgets above
 HOOK_EVENTS = ("resume", "pre-suspend", "s5-window-open", "s5-final")
 _HEADER_RE = re.compile(r"^#\s*(on-error|in-save-window|timeout)\s*:(.*)$")
 _hooks_used = 0.0       # s of hook time used so far in this run (see run_hooks)
-_BUILTIN_SIGNALS = ("keepawake", "media", "ssh", "load1", "claude", "sess")   # names a plug-in may not take in the journal line
+_BUILTIN_SIGNALS = ("keepawake", "ssh", "load1", "claude", "sess")   # names a plug-in may not take in the journal line
 
 def _plugin_files(dirpath):
     """[(name, path, problem)] for the plug-ins in one directory, in name order. A plug-in is a
@@ -713,8 +578,12 @@ def run_hooks(event, extra_env=None, only=None):
                 log(f"hook {name} skipped for {event}: no time left ({HOOKS_BUDGET}s for all hooks in a run)")
                 results.append((name, None, []))
                 continue
+            h, hproblem = _plugin_header(path)       # a hook may set '# timeout: N'; a bad header only loses that
+            if hproblem:
+                log(f"hook {name}: {hproblem}: using the default time limit")
+                h = {"timeout": float(CFG["PLUGIN_TIMEOUT"])}
             t0 = time.monotonic()
-            rc, lines, err = _run_plugin(path, [event], env, min(float(CFG["PLUGIN_TIMEOUT"]), left))
+            rc, lines, err = _run_plugin(path, [event], env, min(h["timeout"], left))
             _hooks_used += time.monotonic() - t0
             if rc != 0:
                 log(f"hook {name} {event}: " + (err or f"exit {rc}"))
@@ -767,15 +636,6 @@ def is_busy(ignore_claude=False):
         return True, "keep-awake flag set", "keepawake=ON"
     early, late = plugin_checks()
     budget = [CHECKS_BUDGET]                          # s of plug-in time for all checks in this pass
-    try:
-        playing, mdetail = media_streaming(); sig["media"] = mdetail
-        if playing:
-            return True, f"media stream playing ({mdetail})", _sigstr(sig)
-    except Exception as e:
-        # Fail OPEN (like the Claude signal, unlike the rails above): an unreachable Jellyfin has
-        # no stream, so a check error must not strand the box awake. A real stream is re-detected
-        # next cycle; the box needs SUSPEND_IDLE of *continuous* idle to sleep anyway.
-        sig["media"] = f"ERR({type(e).__name__})"
     why = run_checks(early, sig, ignore_claude, budget)
     if why:
         return True, why, _sigstr(sig)
@@ -1329,7 +1189,6 @@ def handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f):
         rm_f(escalate_pending_f)
         clear_s5_warn()
         write_ts(last_active_f, now)
-        notify_ha("online", "awake (escalation cancelled)", now)
         hooks_resume("awake (escalation cancelled)")
         write_status(now, True, reason, 0, armed)   # clear the S5 countdown on the bar
         log(f"[{mode}] escalation cancelled — box in use ({reason})")
@@ -1361,8 +1220,7 @@ def handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f):
 
     rm_f(escalate_pending_f)
     clear_s5_warn()
-    notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
-    hooks_going_down("s5-final", "off-s5", "cold boot on wake", age)
+    hooks_going_down("s5-final", "off-s5", "cold boot on wake (WoL -> ~1 min POST)", age)
     broadcast(poweroff_msg("— it stayed idle through its sleep (S3) window"))
     log(f"[ARMED] POWEROFF (S5, escalation wake, idle {int(age)}s) -> executing")
     try:
@@ -1441,10 +1299,9 @@ def main():
     log(f"[{mode}] {'BUSY' if busy else 'idle'}: {reason} | {sigs} | idle={int(idle)}s "
         f"grace_left={int(max(0, CFG['RESUME_GRACE'] - (now - resumed_at)))}s")
 
-    # Mark the box online for the dashboard. Dedup'd, so this only actually POSTs on the
-    # first awake cycle after a wake/boot; on a cycle that goes on to suspend it is a
-    # no-op (ha_last already 'online') and the suspend branch below POSTs 'asleep-s3'.
-    notify_ha("online", "awake", now)
+    # Tell the hooks the machine is up (a dashboard add-on marks it online). A hook that has
+    # already been told since the last wake or boot is not run again, so this costs nothing
+    # on an ordinary cycle.
     hooks_resume("awake")
 
     if busy:
@@ -1491,13 +1348,11 @@ def main():
 
     if action == "SUSPEND":
         clear_s5_warn()                           # going to S3 (lossless) -> drop any stale S5 warn
-        notify_ha("asleep-s3", "instant wake (WoL -> resume in seconds)", now)
-        hooks_going_down("pre-suspend", "asleep-s3", "instant wake", idle)
+        hooks_going_down("pre-suspend", "asleep-s3", "instant wake (WoL -> resume in seconds)", idle)
         broadcast(suspend_msg(idle))
     else:
         clear_s5_warn()
-        notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
-        hooks_going_down("s5-final", "off-s5", "cold boot on wake", idle)
+        hooks_going_down("s5-final", "off-s5", "cold boot on wake (WoL -> ~1 min POST)", idle)
         broadcast(poweroff_msg(f"after {_fmt_dur(idle)} of inactivity"))
     log(f"[ARMED] {action} (idle {int(idle)}s) -> executing")
     try:

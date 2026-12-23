@@ -22,6 +22,7 @@ online/offline.
 4. **Developer Tools → YAML → Check Configuration**, then **Restart**.
 5. On the server, set in `/etc/server-autosleep/config`:
    `HA_STATE_WEBHOOK=http://<home-assistant>:8123/api/webhook/server-state-report`
+   then turn the add-on on: `sudo autosleep-addon enable homeassistant`
 6. **Developer Tools → States**: confirm `switch.server_wol`, `sensor.server_status` ("Awake" /
    "Asleep (S3)" / "Off (S5)" with `since`, `offline_for`, `wake_type`) and
    `sensor.server_reported_state`.
