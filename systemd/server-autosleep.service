@@ -6,5 +6,6 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/autosleepd
-# never let a hung check wedge the run
-TimeoutStartSec=60
+# Never let a hung check wedge the run. A normal run takes about a second; 90 s leaves room for
+# plug-ins at their slowest (see the budgets in autosleepd) plus the built-in network calls timing out.
+TimeoutStartSec=90

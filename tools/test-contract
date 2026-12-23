@@ -1,0 +1,575 @@
+#!/usr/bin/env python3
+"""test-contract — every rule in docs/CONTRACT.md, tested both ways against the real loader.
+Loads the daemon source as a module (nothing in it runs at import), points it at plug-in directories
+and a state directory in a temp folder, and writes small fixture plug-ins there. Nothing live is
+touched: no built-in check is called, and nothing suspends or powers off."""
+import atexit, importlib.machinery, importlib.util, json, os, re, shutil, sys, tempfile, time
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("autosleepd", os.path.join(here, "..", "autosleepd"))
+d = importlib.util.module_from_spec(importlib.util.spec_from_loader("autosleepd", loader))
+loader.exec_module(d)
+
+fails = []
+def check(name, got, want):
+    if got != want:
+        fails.append(f"{name}: got {got!r}, want {want!r}")
+
+root = tempfile.mkdtemp(prefix="autosleep-contract-")
+atexit.register(shutil.rmtree, root, ignore_errors=True)
+logs = []
+d.log = logs.append                                   # no syslog from a test
+
+def fresh():
+    """Empty plug-in and state directories."""
+    base = tempfile.mkdtemp(dir=root)
+    for sub in ("checks.d", "hooks.d", "state"):
+        os.mkdir(os.path.join(base, sub), 0o755)
+    d.CFG.update(CHECKS_DIR=os.path.join(base, "checks.d"), HOOKS_DIR=os.path.join(base, "hooks.d"),
+                 STATE_DIR=os.path.join(base, "state"), ARMED_FILE=os.path.join(base, "armed"),
+                 PLUGIN_TIMEOUT=3, HOST="testhost")
+    d._hooks_used = 0.0                               # each case is a new run of the daemon
+    del logs[:]
+    return base
+
+def plugin(kind, name, body, mode=0o755):
+    path = os.path.join(d.CFG["CHECKS_DIR" if kind == "check" else "HOOKS_DIR"], name)
+    with open(path, "w") as f:
+        f.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(path, mode)
+    return path
+
+def checks(in_window=False, budget=None):
+    """Run all plug-in checks as is_busy does. -> (reason or None, signals dict)."""
+    early, late = d.plugin_checks()
+    sig = {}
+    left = [d.CHECKS_BUDGET if budget is None else budget]
+    why = d.run_checks(early, sig, in_window, left) or d.run_checks(late, sig, in_window, left)
+    return why, sig
+
+# ---------------------------------------------------------------- checks: exit status and output
+fresh()
+check("no plug-ins: not busy", checks(), (None, {}))
+
+fresh(); plugin("check", "20-quiet", "echo 'nothing on'; exit 0")
+check("exit 0 is not busy, line 1 is the detail", checks(), (None, {"quiet": "nothing on"}))
+
+fresh(); plugin("check", "20-quiet", "exit 0")
+check("exit 0 with no output", checks(), (None, {"quiet": "no"}))
+
+fresh(); plugin("check", "20-backup.sh", "echo 'restic running'; exit 1")
+check("exit 1 is busy; name loses digits and extension", checks(),
+      ("check backup: restic running", {"backup": "restic running"}))
+
+fresh(); plugin("check", "20-backup", "echo 'pid 12'; echo 'a backup is running'; exit 1")
+check("line 2 is the reason when busy", checks(), ("a backup is running", {"backup": "pid 12"}))
+fresh(); plugin("check", "20-backup", "echo; echo '  '; echo 'pid 12'; echo; echo 'a backup is running'; exit 1")
+check("blank lines are skipped", checks(), ("a backup is running", {"backup": "pid 12"}))
+fresh(); plugin("check", "20-long", "echo short; head -c 600 /dev/zero | tr '\\0' y; exit 1")
+check("a long reason is cut to 160 characters", checks(), ("y" * 160, {"long": "short"}))
+fresh(); plugin("check", "20-big", "head -c 5000 /dev/zero | tr '\\0' x; echo; echo second; exit 1")
+check("only the first 4 KB is read: a second line past it is never seen", checks(), ("check big: " + "x" * 160, {"big": "x" * 160}))
+
+fresh(); plugin("check", "20-noisy", "printf 'a|b\\tc %s\\n' \"$(head -c 400 /dev/zero | tr '\\0' x)\"; exit 0")
+_, sig = checks()
+check("detail has no pipe, no tab", ("|" in sig["noisy"], "\t" in sig["noisy"]), (False, False))
+check("detail is cut to 160 characters", len(sig["noisy"]), 160)
+
+# ---------------------------------------------------------------- checks: errors, each way
+fresh(); plugin("check", "20-broken", "exit 3")
+check("an error means busy by default", checks(),
+      ("FAIL-SAFE: check broken errored (exit 3)", {"broken": "ERR(exit 3)"}))
+
+for status, shown in (("exit 2", "exit 2"), ("exit 255", "exit 255"), ("kill -TERM $$", "exit -15")):
+    fresh(); plugin("check", "20-broken", status)
+    check(f"'{status}' is an error, not busy and not idle", checks()[1], {"broken": f"ERR({shown})"})
+
+fresh(); plugin("check", "20-broken", "# on-error: ignore\nexit 3")
+check("on-error: ignore sits the check out", checks(), (None, {"broken": "ERR(exit 3)"}))
+
+fresh(); plugin("check", "20-broken", "# on-error: busy\nexit 3")
+check("on-error: busy, said out loud", checks()[0], "FAIL-SAFE: check broken errored (exit 3)")
+
+fresh(); plugin("check", "20-slow", "# timeout: 0.3\nsleep 30; exit 0")
+t = time.monotonic(); got = checks(); took = time.monotonic() - t
+check("a check that runs over is an error that means busy", got,
+      ("FAIL-SAFE: check slow errored (timed out)", {"slow": "ERR(timed out)"}))
+check("...and is killed, not waited for", took < 3, True)
+
+fresh(); plugin("check", "20-slow", "# timeout: 0.3\n# on-error: ignore\nsleep 30; exit 0")
+check("a slow check with on-error: ignore is not busy", checks(), (None, {"slow": "ERR(timed out)"}))
+
+fresh(); d.CFG["PLUGIN_TIMEOUT"] = 0.3; plugin("check", "20-slow", "sleep 30; exit 0")
+t = time.monotonic(); got = checks()[0]; took = time.monotonic() - t
+check("PLUGIN_TIMEOUT is the default time limit", (got, took < 3), ("FAIL-SAFE: check slow errored (timed out)", True))
+
+fresh()
+marker = os.path.join(d.CFG["STATE_DIR"], "child-alive")
+plugin("check", "20-forks", f"# timeout: 0.3\n# on-error: ignore\n(sleep 1.5; touch {marker}) &\nsleep 30")
+checks(); time.sleep(2.2)
+check("what a killed plug-in started dies with it", os.path.exists(marker), False)
+
+fresh(); plugin("check", "20-typo", "# on-error: maybe\nexit 0")
+check("a bad header value means busy and the check is not run", checks(),
+      ("FAIL-SAFE: check typo not run (bad header 'on-error: maybe')", {"typo": "ERR(bad header 'on-error: maybe')"}))
+
+fresh(); plugin("check", "20-typo", "# on-error: ignore\n# timeout: soon\nexit 0")
+check("...whatever on-error says", checks()[0], "FAIL-SAFE: check typo not run (bad header 'timeout: soon')")
+for bad in ("# timeout: 3 seconds", "# in-save-window: skip  # because", "# on-error:", "#on-error : Ignore"):
+    fresh(); plugin("check", "20-typo", bad + "\nexit 0")
+    check(f"header '{bad}' is refused, not quietly defaulted", checks()[0].startswith("FAIL-SAFE: check typo not run (bad header"), True)
+fresh(); plugin("check", "20-ok", "\n" * 30 + "#  on-error :ignore\n#timeout:0.5\nexit 3")
+check("spacing in a header is free, and line 32 still counts", checks(), (None, {"ok": "ERR(exit 3)"}))
+fresh(); plugin("check", "20-late", "\n" * 45 + "# on-error: ignore\nexit 3")
+check("a header after line 40 is not a header", checks()[0], "FAIL-SAFE: check late errored (exit 3)")
+
+fresh()
+with open(os.path.join(d.CFG["CHECKS_DIR"], "20-nonsense"), "w") as f:
+    f.write("this is not a program\n")
+os.chmod(os.path.join(d.CFG["CHECKS_DIR"], "20-nonsense"), 0o755)
+check("a file that cannot be started is an error", checks()[0], "FAIL-SAFE: check nonsense errored (could not start)")
+
+fresh(); plugin("check", "20-a", "exit 0"); plugin("check", "60-b", "exit 0")
+check("no time left in the pass is an error that means busy", checks(budget=-1)[0],
+      "FAIL-SAFE: check a errored (no time left)")
+fresh(); plugin("check", "20-slow", "# timeout: 20\nsleep 30")
+t = time.monotonic(); got = checks(budget=0.3)[0]; took = time.monotonic() - t
+fresh()
+for n in ("20-a", "30-b", "40-c"):
+    plugin("check", n, "# on-error: ignore\nsleep 0.4")
+check("the pass's time is used up by the checks as they run", checks(budget=0.6)[1],
+      {"a": "no", "b": "ERR(timed out)", "c": "ERR(no time left)"})
+check("a check is cut short at the end of the pass", (got, took < 2), ("FAIL-SAFE: check slow errored (timed out)", True))
+
+# ---------------------------------------------------------------- how a plug-in is run
+fresh()
+marker = os.path.join(d.CFG["STATE_DIR"], "bg-done")
+plugin("check", "20-bg", f"(sleep 1.5; touch {marker}) &\necho working; echo 'still working'; exit 1")
+t = time.monotonic(); got = checks(); took = time.monotonic() - t
+check("the answer is the plug-in's own exit, not its background job's", got, ("still working", {"bg": "working"}))
+check("...without waiting for the background job", took < 1, True)
+time.sleep(2)
+check("...which is killed when the plug-in exits", os.path.exists(marker), False)
+
+fresh(); plugin("check", "20-io", "cat; echo hidden >&2; echo shown; exit 0")
+t = time.monotonic(); got = checks(); took = time.monotonic() - t
+check("standard input is empty and standard error is not read", (got, took < 1), ((None, {"io": "shown"}), True))
+
+fresh(); plugin("check", "20-loud", "# timeout: 1\n# on-error: ignore\nyes 'a long line of output, over and over'")
+import resource
+before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+got = checks()
+check("endless output: the check times out", got[1], {"loud": "ERR(timed out)"})
+check("...and the daemon keeps none of it (under 20 MB more)", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before < 20000, True)
+
+fresh(); plugin("check", "20-much", "head -c 100000 /dev/zero | tr '\\0' x; echo; echo second; exit 0")
+check("output past 4 KB is thrown away", checks(), (None, {"much": "x" * 160}))
+
+# ---------------------------------------------------------------- checks: which files count
+fresh()
+plugin("check", "20-off", "exit 1", mode=0o644)
+plugin("check", ".hidden", "exit 1"); plugin("check", "20-backup~", "exit 1")
+os.mkdir(os.path.join(d.CFG["CHECKS_DIR"], "30-dir"))
+check("no execute bit, dot files, ~ files and directories are ignored", checks(), (None, {}))
+
+fresh(); plugin("check", "20-open", "exit 0", mode=0o777)
+check("a check others can write is refused, and that means busy", checks(),
+      ("FAIL-SAFE: check open not run (the file is writable by others)", {"open": "ERR(the file is writable by others)"}))
+
+real_geteuid = os.geteuid
+fresh(); plugin("check", "20-theirs", "exit 0"); os.geteuid = lambda: real_geteuid() + 1
+check("a check owned by someone else is refused", checks()[0], "FAIL-SAFE: check theirs not run (its directory is writable by others)")
+os.geteuid = real_geteuid
+
+real_lstat = os.lstat
+def lstat_other_owner(path, *a, **kw):                # as if the file (only the file) belonged to someone else
+    st = real_lstat(path, *a, **kw)
+    return os.stat_result((st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1, st.st_gid, st.st_size, 0, 0, 0))
+fresh(); plugin("check", "20-theirs", "exit 0"); os.lstat = lstat_other_owner
+got = checks()[0]; os.lstat = real_lstat
+check("a file owned by someone else, in a good directory, is refused", got, "FAIL-SAFE: check theirs not run (the file is writable by others)")
+fresh(); plugin("check", "20-group", "exit 0", mode=0o775)
+check("a group-writable file is refused", checks()[0], "FAIL-SAFE: check group not run (the file is writable by others)")
+fresh(); plugin("check", "20-fine", "exit 0"); os.chmod(d.CFG["CHECKS_DIR"], 0o775)
+check("a group-writable directory is refused", checks()[0], "FAIL-SAFE: check fine not run (its directory is writable by others)")
+
+fresh(); plugin("check", "10-ssh", "echo mine; exit 0")
+check("a check named like a built-in one keeps its whole file name", checks(), (None, {"10-ssh": "mine"}))
+
+fresh(); target = plugin("hook", "target", "exit 1"); os.symlink(target, os.path.join(d.CFG["CHECKS_DIR"], "20-link"))
+check("a symbolic link is refused", checks()[0], "FAIL-SAFE: check link not run (it is a symbolic link)")
+fresh(); os.symlink("/nonexistent/x", os.path.join(d.CFG["CHECKS_DIR"], "20-dangling"))
+check("...a dangling one too: a broken check is never just missing", checks()[0], "FAIL-SAFE: check dangling not run (it is a symbolic link)")
+fresh(); plugin("check", "20-a", "exit 0"); os.chmod(d.CFG["CHECKS_DIR"], 0o000)
+if real_geteuid() != 0:
+    check("a directory that cannot be read means busy, not 'no checks'", checks()[0],
+          "FAIL-SAFE: check directory not run (cannot read the directory (PermissionError))")
+os.chmod(d.CFG["CHECKS_DIR"], 0o755)
+fresh(); os.rmdir(d.CFG["CHECKS_DIR"])
+check("a directory that does not exist means no checks", checks(), (None, {}))
+
+fresh(); plugin("check", "20-x", "echo one; exit 0"); plugin("check", "30-x.sh", "echo two; exit 0")
+check("two checks with one short name: the second keeps its file name", checks(), (None, {"x": "one", "30-x.sh": "two"}))
+
+fresh(); plugin("check", "20-fine", "exit 0"); os.chmod(d.CFG["CHECKS_DIR"], 0o777)
+check("a directory others can write is refused", checks()[0],
+      "FAIL-SAFE: check fine not run (its directory is writable by others)")
+os.chmod(d.CFG["CHECKS_DIR"], 0o755)
+
+# ---------------------------------------------------------------- checks: order, save window, environment
+fresh()
+order = os.path.join(d.CFG["STATE_DIR"], "order")
+for n in ("70-c", "10-a", "50-b"):
+    plugin("check", n, f"echo {n} >> {order}; exit 0")
+early, late = d.plugin_checks()
+check("names before 50 run before the built-in SSH and load checks", [f[0] for f in early], ["10-a"])
+check("the rest run after", [f[0] for f in late], ["50-b", "70-c"])
+checks()
+check("checks run in name order", open(order).read().split(), ["10-a", "50-b", "70-c"])
+plugin("check", "49-d", "exit 0"); plugin("check", "45-e", "exit 0")
+check("names before '50' run before the built-in checks, '50' and later after them",
+      tuple([n for n, _, _ in part] for part in d.plugin_checks()), (["10-a", "45-e", "49-d"], ["50-b", "70-c"]))
+
+fresh()
+plugin("check", "10-first", "echo busy-first; exit 1"); plugin("check", "20-second", f"touch {os.path.join(d.CFG['STATE_DIR'], 'ran')}; exit 1")
+why, sig = checks()
+check("the first busy answer wins", (why, sorted(sig)), ("check first: busy-first", ["first"]))
+check("...and later checks are not run", os.path.exists(os.path.join(d.CFG["STATE_DIR"], "ran")), False)
+
+fresh(); plugin("check", "20-echo", "# in-save-window: skip\necho reacting; exit 1")
+check("in-save-window: skip runs outside the window", checks(in_window=False)[0], "check echo: reacting")
+check("in-save-window: skip is left out inside it", checks(in_window=True), (None, {"echo": "suppressed(S5-window)"}))
+
+fresh(); plugin("check", "20-real", "echo typing; exit 1")
+check("the default is to run inside the window too", checks(in_window=True)[0], "check real: typing")
+
+fresh()
+envf = os.path.join(d.CFG["STATE_DIR"], "env")
+plugin("check", "20-env", f"env | sort > {envf}; pwd >> {envf}; echo \"args=$#\" >> {envf}; exit 0")
+checks(in_window=True)
+env = open(envf).read().split("\n")
+for want in ("AUTOSLEEP_CONTRACT=1", "AUTOSLEEP_HOST=testhost", "AUTOSLEEP_ARMED=0", "AUTOSLEEP_IN_SAVE_WINDOW=1",
+             "AUTOSLEEP_STATE_DIR=" + d.CFG["STATE_DIR"], "AUTOSLEEP_CONFIG_DIR=" + d.CONFIG_DIR,
+             "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG=C.UTF-8", "/", "args=0"):
+    check(f"a check is given {want}", want in env, True)
+check("a check is given nothing else from the daemon's environment",
+      [l for l in env if "=" in l and not l.startswith(("AUTOSLEEP_", "PATH=", "LANG=", "PWD=", "SHLVL=", "_=", "OLDPWD=", "args="))], [])
+open(d.CFG["ARMED_FILE"], "w").close(); checks()
+check("AUTOSLEEP_ARMED is 1 when armed", "AUTOSLEEP_ARMED=1" in open(envf).read().split("\n"), True)
+
+# is_busy itself, with the built-in checks stubbed out: plug-ins sit where the contract says
+fresh()
+calls = []
+d.keepawake_active = lambda now: False
+d.media_streaming = lambda: (calls.append("media"), (False, "off"))[1]
+d.ssh_active_count = lambda grace: (calls.append("ssh"), (0, "0"))[1]
+d.loadavg1 = lambda: (calls.append("load"), 0.0)[1]
+d.CFG["CLAUDE_ACTIVITY_IDLE"] = 0; d.CFG["CLAUDE_EVENT_IDLE"] = 0
+plugin("check", "10-early", "echo e; exit 0"); plugin("check", "60-late", "echo l; exit 0")
+check("is_busy: idle with two quiet plug-ins", d.is_busy(), (False, "idle", "media=off early=e ssh=0 load1=0.00 late=l"))
+plugin("check", "70-ssh", "echo mine; exit 0"); plugin("check", "80-echo", "# in-save-window: skip\necho x; exit 1")
+check("is_busy: a plug-in named like a built-in keeps its file name; busy outside the window",
+      d.is_busy(), (True, "check echo: x", "media=off early=e ssh=0 load1=0.00 late=l 70-ssh=mine echo=x"))
+check("is_busy: inside the save window a 'skip' check is left out", d.is_busy(ignore_claude=True),
+      (False, "idle", "media=off early=e ssh=0 load1=0.00 claude=suppressed(S5-window) sess=suppressed(S5-window) late=l 70-ssh=mine echo=suppressed(S5-window)"))
+os.remove(os.path.join(d.CFG["CHECKS_DIR"], "70-ssh")); os.remove(os.path.join(d.CFG["CHECKS_DIR"], "80-echo"))
+plugin("check", "60-late", "echo l; exit 1")
+check("is_busy: a late plug-in says busy", d.is_busy()[:2], (True, "check late: l"))
+del calls[:]; plugin("check", "10-early", "echo e; exit 1")
+check("is_busy: an early plug-in says busy before SSH and load are asked", (d.is_busy()[1], calls), ("check early: e", ["media"]))
+d.keepawake_active = lambda now: True
+check("is_busy: a manual hold still comes first", d.is_busy(), (True, "keep-awake flag set", "keepawake=ON"))
+
+# ---------------------------------------------------------------- hooks
+fresh()
+out = os.path.join(d.CFG["STATE_DIR"], "hook-env")
+plugin("hook", "50-rec", f"echo \"arg=$1 n=$#\" > {out}; env | sort >> {out}; exit 0")
+d.hooks_going_down("pre-suspend", "asleep-s3", "instant wake", 1800.7)
+env = open(out).read().split("\n")
+for want in ("arg=pre-suspend n=1", "AUTOSLEEP_EVENT=pre-suspend", "AUTOSLEEP_STATE=asleep-s3", "AUTOSLEEP_DETAIL=instant wake",
+             "AUTOSLEEP_IDLE_SECONDS=1800", "AUTOSLEEP_CONTRACT=1", "AUTOSLEEP_HOST=testhost"):
+    check(f"pre-suspend hook is given {want}", want in env, True)
+d.hooks_going_down("s5-final", "off-s5", "cold boot on wake", 9000)
+env = open(out).read().split("\n")
+check("s5-final hook: event and state", ("arg=s5-final n=1" in env, "AUTOSLEEP_STATE=off-s5" in env), (True, True))
+
+fresh()
+plugin("hook", "10-hangs", "sleep 30"); plugin("hook", "20-fails", "exit 7")
+plugin("hook", "30-open", "exit 0", mode=0o777)
+plugin("hook", "40-ok", f"touch {os.path.join(d.CFG['STATE_DIR'], 'ok-ran')}")
+d.CFG["PLUGIN_TIMEOUT"] = 0.3
+t = time.monotonic(); res = d.run_hooks("pre-suspend"); took = time.monotonic() - t
+check("a hook that hangs is killed, one that fails or is refused is ignored, the rest still run",
+      [(n, rc) for n, rc, _ in res], [("10-hangs", None), ("20-fails", 7), ("30-open", None), ("40-ok", 0)])
+check("...quickly", took < 3, True)
+check("...and the last hook really ran", os.path.exists(os.path.join(d.CFG["STATE_DIR"], "ok-ran")), True)
+check("each problem is logged", [bool(re.search(p, "\n".join(logs))) for p in
+      ("hook 10-hangs pre-suspend: timed out", "hook 20-fails pre-suspend: exit 7", "hook 30-open NOT run")], [True] * 3)
+
+fresh(); plugin("hook", "10-a", "exit 0"); plugin("hook", "20-b", "exit 0")
+saved = d.HOOKS_BUDGET; d.HOOKS_BUDGET = -1
+check("no hook time left: hooks are skipped, nothing raises", [rc for _, rc, _ in d.run_hooks("s5-final")], [None, None])
+fresh(); d.HOOKS_BUDGET = 0.6; d.CFG["PLUGIN_TIMEOUT"] = 5
+for n in ("10-a", "20-b", "30-c"):
+    plugin("hook", n, "sleep 0.4")
+t = time.monotonic(); res = [rc for _, rc, _ in d.run_hooks("resume")] + [rc for _, rc, _ in d.run_hooks("pre-suspend")]
+took = time.monotonic() - t
+check("all hooks in one run share one time budget, across events", (res, took < 0.6 + d.KILL_WAIT + 0.4), ([0, None, None, None, None, None], True))
+fresh(); d.HOOKS_BUDGET = 0.6; plugin("hook", "10-a", "exit 0")
+r1 = d.run_hooks("s5-window-open"); time.sleep(0.8); r2 = d.run_hooks("s5-final")
+check("...but the daemon's own slow work in between does not use it up", [rc for _, rc, _ in r1 + r2], [0, 0])
+fresh(); d.CHECKS_BUDGET, saved_cb = 0.6, d.CHECKS_BUDGET
+plugin("check", "20-a", "exit 0"); plugin("check", "70-b", "exit 0")
+d.media_streaming = lambda: (time.sleep(0.8), (False, "off"))[1]
+d.keepawake_active = lambda now: False
+check("a slow built-in check does not use up the plug-in checks' time", d.is_busy()[:2], (False, "idle"))
+d.CHECKS_BUDGET = saved_cb; d.media_streaming = lambda: (False, "off")
+d.HOOKS_BUDGET = saved
+d.CFG["HOOKS_DIR"] = os.path.join(root, "does-not-exist")
+check("no hooks directory is fine", d.run_hooks("resume"), [])
+
+# resume: repeated until the hook has exited 0 once, then not again until the next sleep
+fresh()
+count = os.path.join(d.CFG["STATE_DIR"], "count"); flag = os.path.join(d.CFG["STATE_DIR"], "far-end-up")
+plugin("hook", "50-flaky", f"[ \"$1\" = resume ] || exit 0\necho x >> {count}\n[ -e {flag} ]")
+plugin("hook", "60-good", f"[ \"$1\" = resume ] && echo \"$AUTOSLEEP_STATE\" >> {count}.good; exit 0")
+runs = lambda p: len(open(p).read().split()) if os.path.exists(p) else 0
+d.hooks_resume("awake"); d.hooks_resume("awake")
+check("a resume hook that fails is run again next cycle", runs(count), 2)
+check("a resume hook that worked is not", (runs(count + ".good"), open(count + ".good").read().strip()), (1, "online"))
+open(flag, "w").close(); d.hooks_resume("awake"); d.hooks_resume("awake"); d.hooks_resume("awake")
+check("...until it has worked once", runs(count), 3)
+d.hooks_going_down("pre-suspend", "asleep-s3", "instant wake", 1800); d.hooks_resume("awake")
+check("after a sleep every hook is told resume again", (runs(count), runs(count + ".good")), (4, 2))
+
+# ---------------------------------------------------------------- asking for time before a power-off
+CAP = d.S5_DEFER_CAP
+def hold(now, lead):
+    return d.s5_hook_hold(now, lead)[0]
+def until():
+    return d.read_ts(d._s5_hook_until_file())
+
+fresh()
+check("no hooks: no delay, no state files", (hold(1000.0, 120), os.listdir(d.CFG["STATE_DIR"])), (False, []))
+
+fresh()
+rec = os.path.join(d.CFG["STATE_DIR"], "win")
+plugin("hook", "50-quiet", f"[ \"$1\" = s5-window-open ] && echo \"$AUTOSLEEP_WINDOW_AGE $AUTOSLEEP_LEAD_SECONDS\" >> {rec}; exit 0")
+check("a hook that asks for nothing does not delay", hold(1000.0, 120), False)
+hold(1060.0, 120)
+check("s5-window-open: age 0 first, then the age; lead given", open(rec).read().split("\n")[:2], ["0 120", "60 120"])
+hold(1120.0, 300)
+check("...the lead is the one in force", open(rec).read().split("\n")[2], "120 300")
+fresh(); rec2 = os.path.join(d.CFG["STATE_DIR"], "rec2")
+plugin("hook", "50-up", f"echo \"$1|$AUTOSLEEP_STATE|$AUTOSLEEP_DETAIL\" >> {rec2}; exit 0")
+d.hooks_resume("awake")
+check("resume: state 'online' and the detail the daemon gives", open(rec2).read().strip(), "resume|online|awake")
+
+fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo delay; exit 0")
+check("'delay' holds the power-off", hold(1000.0, 120), True)
+check("...for one save window", until(), 1120.0)
+check("...still held inside it", hold(1060.0, 120), True)
+check("...and released when it has run out", hold(1121.0, 120), False)
+
+fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo 'delay 45'; exit 0")
+check("'delay N' holds for N seconds", (hold(1000.0, 120), until(), hold(1046.0, 120)), (True, 1045.0, False))
+
+fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo 'delay 99999'; exit 0")
+check("a delay longer than the save window is cut to it", (hold(1000.0, 120), until()), (True, 1120.0))
+check("...and that is logged", any("cut to the save window (120s)" in l for l in logs), True)
+check("asking again restarts the window", (hold(1060.0, 120), until()), (True, 1180.0))
+t0 = 1000.0 + 120 + CAP
+for tick in range(1120, int(t0), 60):                 # the hooks see the pending power-off every cycle
+    hold(float(tick), 120)
+check("asking is still granted at the cap", (hold(t0, 120), until()), (True, t0 + 120))
+check("past the cap it is refused", hold(t0 + 60, 120), True)        # the last grant is still running...
+check("...the deadline no longer moves", until(), t0 + 120)
+check("...so the power-off goes ahead when that grant runs out", hold(t0 + 121, 120), False)
+check("...and the refusal is logged", any("refused (deferral cap reached)" in l for l in logs), True)
+check("a hook that asks every cycle is bounded by window + cap + window", (t0 + 120) - 1000.0, 120 + CAP + 120)
+
+fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
+check("with the save window off, a delay is refused", (hold(1000.0, 0), until()), (False, None))
+check("...and logged", any("refused (the save window is switched off)" in l for l in logs), True)
+
+fresh(); plugin("hook", "50-junk", "echo 'delay soon'; echo 'DELAY 50'; echo 'delay -5'; echo ' delay 30 seconds'; exit 0")
+check("anything that is not exactly 'delay' or 'delay N' asks for nothing", (hold(1000.0, 120), until()), (False, None))
+
+fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
+hold(1000.0, 120); d.clear_s5_warn()
+check("a cancelled power-off forgets the delay", [f for f in os.listdir(d.CFG["STATE_DIR"]) if f.startswith("s5_hook")], [])
+
+fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo delay; exit 0")
+d.write_ts(d._s5_hook_until_file(), 999999.0); d.write_ts(d._s5_hook_episode_file(), 100.0); d.write_ts(d._s5_hook_seen_file(), 300.0)
+check("a delay left over from a power-off the hooks last saw over 10 minutes ago is not honoured", (hold(1000.0, 120), until()), (True, 1120.0))
+
+fresh(); plugin("hook", "50-fails", "echo delay; exit 7")
+check("a hook that fails is ignored, its delay too", (hold(1000.0, 120), until()), (False, None))
+
+# the gate before a power-off, with the built-in Claude warning finding no sessions
+fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 120 ] && echo delay; exit 0")
+d.claude_panes = lambda: []
+got = [d.s5_ready(1000.0 + 60 * i, 120) for i in range(5)]
+check("s5_ready: the window (2 cycles), then a hook's delay (2 more), then go", got, [False, False, False, False, True])
+fresh()
+check("s5_ready without hooks is unchanged: one window", [d.s5_ready(1000.0 + 60 * i, 120) for i in range(3)], [False, False, True])
+fresh(); plugin("hook", "50-ask", "echo delay; exit 0")
+check("s5_ready with the window off ignores hooks' delays", d.s5_ready(1000.0, 0), True)
+
+fresh(); plugin("hook", "50-quiet", "exit 0")
+warned = []
+d.notify_claude_shutdown = lambda lead, panes=None, final=False: warned.append(final)
+d.claude_panes = lambda: ["/s\t%1"]
+d.write_ts(d._s5_hook_episode_file(), 900.0); d.write_ts(d._s5_hook_seen_file(), 940.0)
+d.write_ts(d._s5_warn_file(), 100.0)                  # a Claude warning from before the hooks first saw this power-off,
+d._write_warned_panes(["/s\t%1"]); d.write_ts(d._s5_episode_file(), 100.0)   # ...to this same session
+check("hooks watching a power-off never make an older Claude warning count: sessions are warned afresh",
+      (d.s5_ready(1000.0, 120), warned, d.read_ts(d._s5_warn_file())), (False, [False], 1000.0))
+
+def held_for(lead, panes_at, limit=40000):
+    """Seconds s5_ready holds a power-off against a hook that asks for a delay every cycle."""
+    warned = []
+    d.notify_claude_shutdown = lambda lead, panes=None, final=False: warned.append(final)
+    for i in range(limit // 60):
+        d.claude_panes = lambda i=i: panes_at(i)
+        if d.s5_ready(1000.0 + 60 * i, lead):
+            return 60 * i, warned
+    return None, warned
+for lead in (120, 600):
+    fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
+    took, warned = held_for(lead, lambda i: ["/s\t%1"])
+    check(f"a hook asking every cycle is bounded (window {lead}s, one Claude session)", took is not None and took <= 2 * lead + CAP + 60, True)
+    check("...and the Claude sessions are warned once at the start and once at the end, not over again", warned, [False, True])
+    fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
+    took, _ = held_for(lead, lambda i: ["/s\t%%%d" % (i // 31)])       # a new Claude session every 31 minutes
+    check(f"...also when new Claude sessions keep appearing (window {lead}s)", took is not None and took <= 2 * lead + CAP + 60, True)
+
+# ---------------------------------------------------------------- the daemon really calls the hooks
+class FakeTime:                                       # the daemon's clock, set by the test
+    now = 0.0
+    monotonic = staticmethod(time.monotonic); sleep = staticmethod(time.sleep); strftime = staticmethod(time.strftime)
+    time = staticmethod(lambda: FakeTime.now)
+class FakeSubprocess:                                 # nothing here can suspend or power off: run() only records
+    import subprocess as _real
+    Popen, PIPE, DEVNULL, TimeoutExpired = _real.Popen, _real.PIPE, _real.DEVNULL, _real.TimeoutExpired
+    ran = []
+    run = staticmethod(lambda cmd, **kw: FakeSubprocess.ran.append(cmd[:3]))
+d.subprocess, d.time = FakeSubprocess, FakeTime
+d.load_config = lambda: None
+d.KUMA_CONF = os.path.join(root, "no-kuma.conf")
+d.notify_claude_shutdown = lambda lead, panes=None, final=False: 0
+d.claude_panes = lambda: []
+d.is_busy = lambda ignore_claude=False: (False, "idle", "")
+d.CFG.update(HA_STATE_WEBHOOK="", BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER=7200,
+             ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, CLAUDE_WARN_LEAD=600, RESUME_GRACE=900)
+def daemon_run(now, armed, **stamps):
+    """One run of main() at `now`; returns the events the hook saw and the commands the daemon issued."""
+    d._hooks_used = 0.0
+    FakeTime.now = now; del FakeSubprocess.ran[:]
+    seen = os.path.join(d.CFG["STATE_DIR"], "seen")
+    if os.path.exists(seen):
+        os.remove(seen)
+    (open(d.CFG["ARMED_FILE"], "w").close() if armed else (os.path.exists(d.CFG["ARMED_FILE"]) and os.remove(d.CFG["ARMED_FILE"])))
+    for k, v in stamps.items():
+        d.write_ts(os.path.join(d.CFG["STATE_DIR"], k), v)
+    d.main()
+    events = open(seen).read().split() if os.path.exists(seen) else []
+    return events, [" ".join(c) for c in FakeSubprocess.ran]
+def recorder():
+    fresh()
+    plugin("hook", "50-rec", f"echo \"$1:${{AUTOSLEEP_STATE:-}}\" >> {os.path.join(d.CFG['STATE_DIR'], 'seen')}; exit 0")
+
+recorder()
+check("main, log-only, idle past the limit: 'resume' only, nothing issued",
+      daemon_run(50000.0, False, last_active=40000.0, resumed_at=40000.0), (["resume:online"], []))
+check("main, log-only, next cycle: no hook at all", daemon_run(50060.0, False), ([], []))
+recorder()
+check("main, armed, suspend: resume, then pre-suspend, then the suspend itself",
+      daemon_run(50000.0, True, last_active=47000.0, resumed_at=40000.0),
+      (["resume:online", "pre-suspend:asleep-s3"], ["/usr/sbin/rtcwake -m no", "systemctl suspend"]))
+check("...and the hook will be told 'resume' again after it", os.path.exists(d._hooks_resumed_file()), False)
+recorder()
+got = [daemon_run(60000.0 + 60 * i, True, **({"escalate_pending": 60000.0} if i == 0 else {})) for i in range(3)]
+check("escalation wake, armed: the window is shown to hooks each cycle, then s5-final, then the power-off", got,
+      [(["s5-window-open:"], []), (["s5-window-open:"], []), (["s5-window-open:", "s5-final:off-s5"], ["systemctl --no-wall poweroff"])])
+recorder()
+got = [daemon_run(70000.0 + 60 * i, True, last_active=50000.0, resumed_at=50000.0) for i in range(11)]
+check("awake too long, armed: resume, the long window, then s5-final and the power-off",
+      (got[0], got[5], got[10]), ((["resume:online", "s5-window-open:"], []), (["s5-window-open:"], []),
+                                  (["s5-window-open:", "s5-final:off-s5"], ["systemctl --no-wall poweroff"])))
+recorder()
+check("escalation wake, log-only: hooks are not shown a power-off that will not happen",
+      daemon_run(60000.0, False, escalate_pending=60000.0), ([], []))
+
+asked = []                                            # what main() passes to is_busy, and a scripted answer
+answers = []
+def scripted_busy(ignore_claude=False):
+    asked.append(bool(ignore_claude))
+    return answers.pop(0) if answers else (False, "idle", "")
+d.is_busy = scripted_busy
+recorder(); del asked[:]
+daemon_run(60000.0, True, escalate_pending=60000.0); first = list(asked); del asked[:]
+daemon_run(60060.0, True)
+check("escalation wake: once the save window is open, both looks at 'in use' are told so",
+      (first, asked), ([False, False], [True, True]))
+recorder(); del asked[:]
+runs = [daemon_run(70000.0 + 60 * i, True, last_active=50000.0, resumed_at=50000.0) for i in range(2)]
+check("awake too long: the same", asked, [False, False, True, True])
+recorder(); answers[:] = [(False, "idle", ""), (True, "just arrived", "")]
+check("suspend: the second look says in use, so nothing is issued and no hook says going down",
+      daemon_run(50000.0, True, last_active=47000.0, resumed_at=40000.0), (["resume:online"], []))
+recorder(); answers[:] = [(False, "idle", ""), (True, "just arrived", "")]
+check("escalation wake: the same", daemon_run(60000.0, True, escalate_pending=60000.0), ([], []))
+
+# ---------------------------------------------------------------- the sleep hook, on resume
+import subprocess as sp
+fresh()
+conf = os.path.join(root, "sleepconf"); os.makedirs(conf, exist_ok=True)
+bindir = os.path.join(root, "bin"); os.makedirs(bindir, exist_ok=True)
+for tool in ("logger", "systemctl"):                  # the hook must not reach the real ones from a test
+    with open(os.path.join(bindir, tool), "w") as f:
+        f.write("#!/bin/sh\nexit 0\n")
+    os.chmod(os.path.join(bindir, tool), 0o755)
+with open(os.path.join(conf, "config"), "w") as f:
+    f.write(f"STATE_DIR={d.CFG['STATE_DIR']}\nRTC_WAKEALARM={os.path.join(root, 'rtc')}\nNIC=\n")
+stamps = ("s5_warned_at", "s5_hook_until", "s5_hook_episode", "s5_hook_seen", "hooks_resumed")
+for s_ in stamps:
+    d.write_ts(os.path.join(d.CFG["STATE_DIR"], s_), 1.0)
+check("the hook-delay stamps the daemon keeps are the ones the sleep hook knows",
+      {os.path.basename(f()) for f in (d._s5_hook_until_file, d._s5_hook_episode_file, d._s5_hook_seen_file, d._hooks_resumed_file)},
+      set(stamps[1:]))
+sp.run(["bash", os.path.join(here, "..", "systemd", "system-sleep-autosleep"), "post", "suspend"],
+       env={"AUTOSLEEP_CONFIG_DIR": conf, "PATH": bindir + ":/usr/bin:/bin"}, timeout=20)
+check("a resume clears the save window, any hook delay, and the 'resume already told' list",
+      [s_ for s_ in stamps if os.path.exists(os.path.join(d.CFG["STATE_DIR"], s_))], [])
+
+recorder(); d.is_busy = lambda ignore_claude=False: (True, "someone is here", "")
+check("escalation wake, in use: cancelled, hooks are told 'resume', nothing issued",
+      daemon_run(80000.0, True, escalate_pending=80000.0), (["resume:online"], []))
+
+# ---------------------------------------------------------------- the document says what the code does
+doc = open(os.path.join(here, "..", "docs", "CONTRACT.md")).read()
+src = open(os.path.join(here, "..", "autosleepd")).read()
+unit = open(os.path.join(here, "..", "systemd", "server-autosleep.service")).read()
+limit = int(re.search(r"^TimeoutStartSec=(\d+)$", unit, re.M).group(1))
+check("plug-ins at their slowest leave at least 60 s of the service's time limit for everything else",
+      limit - (2 * (d.CHECKS_BUDGET + d.KILL_WAIT) + d.HOOKS_BUDGET + d.KILL_WAIT) >= 60, True)
+check("the document names this contract version", f"# Plug-in contract, version {d.CONTRACT_VERSION}\n" in doc, True)
+for ev in d.HOOK_EVENTS:
+    check(f"the document lists the event {ev}", f"| `{ev}` |" in doc, True)
+check("the document lists no other event", sorted(re.findall(r"^\| `([a-z0-9-]+)` \| (?:Armed|The machine)", doc, re.M)), sorted(d.HOOK_EVENTS))
+for var in sorted(set(re.findall(r"AUTOSLEEP_[A-Z_]+", src)) - {"AUTOSLEEP_CONFIG_DIR"}):
+    check(f"the document describes {var}", f"`{var}" in doc, True)
+for var in sorted(set(re.findall(r"`(AUTOSLEEP_[A-Z_]+)", doc))):
+    check(f"the code sets {var}", var in src, True)
+check("the document gives the time limits", (f"{d.CHECKS_BUDGET} seconds a pass" in doc, f"share {d.HOOKS_BUDGET} seconds" in doc,
+                                              doc.count("`PLUGIN_TIMEOUT` (%s)" % re.search(r'"PLUGIN_TIMEOUT": (\d+)', src).group(1)) == 2,
+                                              f"plus {d.S5_DEFER_CAP // 60} minutes" in doc), (True, True, True, True))
+
+if fails:
+    print("test-contract: FAIL")
+    for f in fails:
+        print("  " + f)
+    sys.exit(1)
+print("test-contract: PASS")

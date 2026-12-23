@@ -129,6 +129,9 @@ CFG = {
     "JELLYFIN_KEY_FILE": os.path.join(CONFIG_DIR, "jellyfin.key"),  # mode-600 file with a Jellyfin API key. Absent/
                                                        # empty == media check OFF. Present == a playing (or
                                                        # paused-but-loaded) Jellyfin session keeps the box awake.
+    "CHECKS_DIR": os.path.join(CONFIG_DIR, "checks.d"),   # plug-in busy checks (docs/CONTRACT.md)
+    "HOOKS_DIR": os.path.join(CONFIG_DIR, "hooks.d"),     # plug-in hooks (docs/CONTRACT.md)
+    "PLUGIN_TIMEOUT": 3,        # s a check or hook may run before it is killed (a check's header can change its own)
     "STATE_DIR": "/run/server-autosleep",
     "ARMED_FILE": os.path.join(CONFIG_DIR, "armed"),
     "KEEPAWAKE_FILE": "/run/server-autosleep/keepawake",
@@ -474,6 +477,282 @@ def keepawake_active(now):
         return False
     return True
 
+# ---- plug-ins: checks.d and hooks.d (the contract is docs/CONTRACT.md) -----------
+# Everything a plug-in can rely on is written down in docs/CONTRACT.md and tested by
+# tools/test-contract. A change to that behaviour is a new CONTRACT_VERSION.
+CONTRACT_VERSION = 1
+CHECKS_BUDGET = 5      # s, all plug-in checks together in one pass of is_busy() (a run has two passes)
+HOOKS_BUDGET = 10      # s, all hooks together in one run of the daemon, whatever the events
+KILL_WAIT = 0.5        # s to wait for a killed plug-in to go; the budgets above can run over by this much
+# Both budgets count only time spent running plug-ins, never the daemon's own work in between, so a
+# slow built-in check or push cannot use up a plug-in's time. The service kills a run after
+# TimeoutStartSec (90 s). Plug-ins at their slowest take two check passes and the hooks:
+# 2 x 5.5 + 10.5 = 21.5 s of it.
+HOOK_EVENTS = ("resume", "pre-suspend", "s5-window-open", "s5-final")
+_HEADER_RE = re.compile(r"^#\s*(on-error|in-save-window|timeout)\s*:(.*)$")
+_hooks_used = 0.0       # s of hook time used so far in this run (see run_hooks)
+_BUILTIN_SIGNALS = ("keepawake", "media", "ssh", "load1", "claude", "sess")   # names a plug-in may not take in the journal line
+
+def _plugin_files(dirpath):
+    """[(name, path, problem)] for the plug-ins in one directory, in name order. A plug-in is a
+    regular file with an execute bit whose name does not start with '.' or end with '~' (chmod -x
+    turns one off). problem is None, or why it must not be run. The daemon is root, so it refuses
+    a file or directory that anyone but root (or the user the daemon runs as) can write, and a
+    symbolic link (what it points at could be swapped). Only a directory that does not exist
+    means "no plug-ins": one that cannot be read is reported as a plug-in with a problem, so a
+    broken set-up is never mistaken for an empty one."""
+    out = []
+    try:
+        names = sorted(os.listdir(dirpath))
+        dst = os.stat(dirpath)
+    except FileNotFoundError:
+        return out
+    except OSError as e:
+        return [("directory", dirpath, f"cannot read the directory ({type(e).__name__})")]
+    trusted = (0, os.geteuid())
+    dir_problem = None
+    if dst.st_uid not in trusted or dst.st_mode & 0o022:
+        dir_problem = "its directory is writable by others"
+    for name in names:
+        if name.startswith(".") or name.endswith("~"):
+            continue
+        path = os.path.join(dirpath, name)
+        try:
+            st = os.lstat(path)
+        except OSError as e:
+            out.append((name, path, f"cannot be read ({type(e).__name__})"))
+            continue
+        if stat.S_ISLNK(st.st_mode):
+            out.append((name, path, "it is a symbolic link"))
+            continue
+        if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+            continue
+        problem = dir_problem
+        if problem is None and (st.st_uid not in trusted or st.st_mode & 0o022):
+            problem = "the file is writable by others"
+        out.append((name, path, problem))
+    return out
+
+def _plugin_key(name):
+    """'10-media.sh' -> 'media': the name shown in the journal line."""
+    key = re.sub(r"^\d+[-_]?", "", name)
+    key = key.rsplit(".", 1)[0] if "." in key[1:] else key
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", key) or name
+
+def _plugin_header(path):
+    """The settings a check declares in comment lines within its first 40 lines (see
+    docs/CONTRACT.md). -> (settings, problem). Missing lines leave the defaults; a line for one of
+    the three keys with anything but an allowed value is a problem (the check then counts as
+    errored, which is busy), so a typing mistake can never quietly change what a check means."""
+    h = {"on-error": "busy", "in-save-window": "run", "timeout": float(CFG["PLUGIN_TIMEOUT"])}
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16384).decode("utf-8", "replace")
+    except OSError as e:
+        return h, f"unreadable ({type(e).__name__})"
+    for line in head.splitlines()[:40]:
+        m = _HEADER_RE.match(line.strip())
+        if not m:
+            continue
+        k, v = m.group(1), m.group(2).strip()
+        if k == "on-error" and v in ("busy", "ignore"):
+            h[k] = v
+        elif k == "in-save-window" and v in ("run", "skip"):
+            h[k] = v
+        elif k == "timeout" and re.fullmatch(r"\d+(\.\d+)?", v) and float(v) > 0:
+            h[k] = float(v)
+        else:
+            return h, f"bad header '{k}: {_clean(v, 40)}'"
+    return h, None
+
+def _clean(text, limit=160):
+    """One printable line, safe inside the journal line and the pipe-delimited status file."""
+    text = "".join(c if c.isprintable() else " " for c in text).replace("|", "/").strip()
+    return text[:limit]
+
+def _plugin_env(extra=None):
+    env = {
+        "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        "LANG": "C.UTF-8",
+        "AUTOSLEEP_CONTRACT": str(CONTRACT_VERSION),
+        "AUTOSLEEP_CONFIG_DIR": CONFIG_DIR,
+        "AUTOSLEEP_STATE_DIR": CFG["STATE_DIR"],
+        "AUTOSLEEP_HOST": CFG["HOST"] or socket.gethostname(),
+        "AUTOSLEEP_ARMED": "1" if os.path.exists(CFG["ARMED_FILE"]) else "0",
+    }
+    env.update({k: str(v) for k, v in (extra or {}).items()})
+    return env
+
+def _run_plugin(path, args, env, timeout):
+    """Run one plug-in, never longer than `timeout` seconds (plus KILL_WAIT). -> (rc, stdout lines,
+    problem). rc is the exit status, or None with problem 'could not start' or 'timed out'. Never
+    raises. It waits for the plug-in itself to exit, not for its output to close, so something it
+    left running in the background cannot hold the daemon up. Only the first 4 KB of output is
+    kept; the rest is read and thrown away. The plug-in gets its own process group, and that whole
+    group is killed when the plug-in exits or runs over."""
+    import select
+    try:
+        p = subprocess.Popen([path] + list(args), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, env=env, cwd="/", start_new_session=True)
+    except Exception:
+        return None, [], "could not start"
+    out, rc, problem = b"", None, None
+    try:
+        fd = p.stdout.fileno()
+        os.set_blocking(fd, False)
+        end = time.monotonic() + max(0.1, timeout)
+        open_, after = True, 0
+        while True:
+            rc = p.poll()
+            if rc is not None:
+                after += 1
+                if after > 20 or len(out) >= 4096:     # it has exited: take what is already there, no more
+                    break
+            left = end - time.monotonic()
+            if rc is None and left <= 0:
+                problem = "timed out"
+                break
+            if open_:
+                ready, _, _ = select.select([fd], [], [], 0 if rc is not None else min(0.05, max(0, left)))
+                if ready:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except BlockingIOError:
+                        chunk = None
+                    if chunk == b"":
+                        open_ = False
+                    elif chunk:
+                        out += chunk[:max(0, 4096 - len(out))]
+                        continue                      # more may be waiting: read on before looking at rc
+            elif rc is None:
+                time.sleep(min(0.05, max(0, left)))
+            if rc is not None:
+                break
+    except Exception:
+        rc, problem = None, problem or "could not start"
+    try:
+        os.killpg(p.pid, 9)                           # the plug-in (if it ran over) and anything it left behind
+    except Exception:
+        pass
+    try:
+        p.wait(timeout=KILL_WAIT)
+    except Exception:
+        pass                                          # still not gone: abandon it, never wait
+    try:
+        p.stdout.close()
+    except Exception:
+        pass
+    if problem:
+        rc = None
+    lines = [l for l in out.decode("utf-8", "replace").splitlines() if l.strip()]
+    return rc, lines, problem
+
+def plugin_checks():
+    """The plug-in checks, split around the built-in SSH and load checks: a check whose file name
+    sorts before '50' runs before them, the rest after. -> (early, late), each a list of
+    (name, path, problem)."""
+    files = _plugin_files(CFG["CHECKS_DIR"])
+    return [f for f in files if f[0] < "50"], [f for f in files if not f[0] < "50"]
+
+def run_checks(files, sig, in_window, budget):
+    """Run plug-in checks in order until one says busy. Fills sig[name] for the journal line.
+    -> the busy reason, or None if none of them is busy. A check that errors (exit status other
+    than 0 or 1, killed for running over, not startable, refused, bad header, or no time left in
+    the pass) counts as busy unless its header says 'on-error: ignore'. budget is a one-item list:
+    the seconds of plug-in time left in this pass, counted down here."""
+    for name, path, problem in files:
+        key = _plugin_key(name)
+        if key in sig or key in _BUILTIN_SIGNALS:     # two files with one short name, or a built-in's name
+            key = name
+        h, hproblem = (None, None) if problem else _plugin_header(path)
+        if problem or hproblem:                       # refused or unreadable: never run, always busy
+            sig[key] = f"ERR({problem or hproblem})"
+            return f"FAIL-SAFE: check {key} not run ({problem or hproblem})"
+        if in_window and h["in-save-window"] == "skip":
+            sig[key] = "suppressed(S5-window)"
+            continue
+        left = budget[0]
+        if left <= 0:
+            rc, lines, err = None, [], "no time left"
+        else:
+            t0 = time.monotonic()
+            rc, lines, err = _run_plugin(path, [], _plugin_env({"AUTOSLEEP_IN_SAVE_WINDOW": 1 if in_window else 0}),
+                                         min(h["timeout"], left))
+            budget[0] -= time.monotonic() - t0
+            err = err or f"exit {rc}"
+        detail = _clean(lines[0]) if lines else ""
+        if rc == 0:
+            sig[key] = detail or "no"
+            continue
+        if rc == 1:
+            sig[key] = detail or "busy"
+            return _clean(lines[1]) if len(lines) > 1 else f"check {key}: {detail or 'busy'}"
+        sig[key] = f"ERR({err})"
+        if h["on-error"] == "busy":
+            return f"FAIL-SAFE: check {key} errored ({err})"
+    return None
+
+def run_hooks(event, extra_env=None, only=None):
+    """Run every hook for one event, in name order. -> [(name, rc, stdout lines)]. Never raises. A
+    hook that runs over is killed. All hooks for all events in one run of the daemon share
+    HOOKS_BUDGET seconds of running time; once that is used up the rest are skipped (rc None).
+    `only` limits the run to those hook names."""
+    global _hooks_used
+    results = []
+    try:
+        env = _plugin_env(dict(extra_env or {}, AUTOSLEEP_EVENT=event))
+        for name, path, problem in _plugin_files(CFG["HOOKS_DIR"]):
+            if only is not None and name not in only:
+                continue
+            if problem:
+                log(f"hook {name} NOT run for {event}: {problem}")
+                results.append((name, None, []))
+                continue
+            left = HOOKS_BUDGET - _hooks_used
+            if left <= 0:
+                log(f"hook {name} skipped for {event}: no time left ({HOOKS_BUDGET}s for all hooks in a run)")
+                results.append((name, None, []))
+                continue
+            t0 = time.monotonic()
+            rc, lines, err = _run_plugin(path, [event], env, min(float(CFG["PLUGIN_TIMEOUT"]), left))
+            _hooks_used += time.monotonic() - t0
+            if rc != 0:
+                log(f"hook {name} {event}: " + (err or f"exit {rc}"))
+            results.append((name, rc, lines))
+    except Exception as e:
+        log(f"hooks for {event} failed (non-fatal): {e!r}")
+    return results
+
+def _hooks_resumed_file(): return os.path.join(CFG["STATE_DIR"], "hooks_resumed")
+
+def hooks_resume(detail):
+    """Tell the hooks the machine is up again. Called every awake cycle; a hook is run until it
+    has exited 0 once, then left alone until the next sleep or boot (so a hook whose far end is
+    briefly unreachable gets another go next cycle, and a healthy one costs nothing)."""
+    try:
+        files = [name for name, _, _ in _plugin_files(CFG["HOOKS_DIR"])]
+        if not files:
+            return
+        try:
+            done = set(json.loads(open(_hooks_resumed_file()).read()))
+        except Exception:
+            done = set()
+        todo = [n for n in files if n not in done]
+        if not todo:
+            return
+        for name, rc, _ in run_hooks("resume", {"AUTOSLEEP_STATE": "online", "AUTOSLEEP_DETAIL": detail}, only=todo):
+            if rc == 0:
+                done.add(name)
+        write_ts(_hooks_resumed_file(), json.dumps(sorted(done)))
+    except Exception as e:
+        log(f"resume hooks failed (non-fatal): {e!r}")
+
+def hooks_going_down(event, state, detail, idle):
+    """pre-suspend / s5-final: the machine is about to stop answering. Also forgets which hooks
+    have seen 'resume', so they are told again when it is back."""
+    rm_f(_hooks_resumed_file())
+    run_hooks(event, {"AUTOSLEEP_STATE": state, "AUTOSLEEP_DETAIL": detail, "AUTOSLEEP_IDLE_SECONDS": int(idle)})
+
 def is_busy(ignore_claude=False):
     """Returns (busy, reason, signals_str). Fail-safe: any error -> busy.
 
@@ -486,6 +765,8 @@ def is_busy(ignore_claude=False):
     sig = {}
     if keepawake_active(time.time()):
         return True, "keep-awake flag set", "keepawake=ON"
+    early, late = plugin_checks()
+    budget = [CHECKS_BUDGET]                          # s of plug-in time for all checks in this pass
     try:
         playing, mdetail = media_streaming(); sig["media"] = mdetail
         if playing:
@@ -495,6 +776,9 @@ def is_busy(ignore_claude=False):
         # no stream, so a check error must not strand the box awake. A real stream is re-detected
         # next cycle; the box needs SUSPEND_IDLE of *continuous* idle to sleep anyway.
         sig["media"] = f"ERR({type(e).__name__})"
+    why = run_checks(early, sig, ignore_claude, budget)
+    if why:
+        return True, why, _sigstr(sig)
     try:
         s, ssh_sig = ssh_active_count(CFG["SSH_IDLE_GRACE"]); sig["ssh"] = ssh_sig
         if s > 0:
@@ -533,6 +817,9 @@ def is_busy(ignore_claude=False):
             sig["sess"] = f"ERR({e!r})"
     elif ignore_claude:
         sig["sess"] = "suppressed(S5-window)"
+    why = run_checks(late, sig, ignore_claude, budget)
+    if why:
+        return True, why, _sigstr(sig)
     return False, "idle", _sigstr(sig)
 
 def _sigstr(sig):
@@ -876,6 +1163,9 @@ def clear_s5_warn():
     rm_f(_s5_warn_file())
     rm_f(_s5_panes_file())
     rm_f(_s5_episode_file())
+    rm_f(_s5_hook_until_file())
+    rm_f(_s5_hook_episode_file())
+    rm_f(_s5_hook_seen_file())
 
 # Beyond a fresh `lead` window, allow this much EXTRA total deferral for late-appearing sessions
 # before forcing the poweroff — so churn (sessions spawning every cycle) can't strand the box awake.
@@ -897,6 +1187,70 @@ def _s5_window_active(now):
     age = now - w
     return 0 <= age <= CFG["CLAUDE_WARN_LEAD"] + S5_DEFER_CAP + 600
 
+def _s5_hook_until_file():   return os.path.join(CFG["STATE_DIR"], "s5_hook_until")    # a hook asked to wait until then
+def _s5_hook_episode_file(): return os.path.join(CFG["STATE_DIR"], "s5_hook_episode")  # when hooks first saw this poweroff
+def _s5_hook_seen_file():    return os.path.join(CFG["STATE_DIR"], "s5_hook_seen")     # when they last saw it
+
+def s5_hook_hold(now, lead):
+    """Run the 's5-window-open' hooks (once a cycle while a poweroff is pending). -> (hold, since):
+    hold is True while a delay one of them asked for is still running; since is when the hooks
+    first saw this pending poweroff if that was before this cycle, else None (the caller uses it
+    to tell a window that a granted delay made old from one left over by an earlier episode). A hook that exits 0 asks by printing a line 'delay' (a full
+    window) or 'delay N' (N seconds). What is granted is bounded three ways:
+      * never more than `lead` seconds from now (the configured save window) per request;
+      * not at all when lead <= 0 (the save window is switched off);
+      * not at all once this poweroff has been pending for more than lead + S5_DEFER_CAP since
+        the hooks first saw it. So the longest a hook can hold it is lead + S5_DEFER_CAP + lead.
+    "This poweroff" ends when clear_s5_warn() runs (the machine was used, or it went down), or when
+    the hooks have not been shown it for 10 minutes; its age is never reset by anything else.
+    Never raises; with no hooks it does nothing and returns (False, None)."""
+    try:
+        if not _plugin_files(CFG["HOOKS_DIR"]):
+            return False, None
+        ep, seen = read_ts(_s5_hook_episode_file()), read_ts(_s5_hook_seen_file())
+        live = ep is not None and seen is not None and ep <= seen <= now and (now - seen) <= 600
+        if not live:
+            ep = now                                     # first cycle of this pending poweroff
+            write_ts(_s5_hook_episode_file(), now)
+            rm_f(_s5_hook_until_file())
+        write_ts(_s5_hook_seen_file(), now)
+        age = now - ep
+        want = 0
+        for name, rc, lines in run_hooks("s5-window-open", {"AUTOSLEEP_WINDOW_AGE": int(age),
+                                                            "AUTOSLEEP_LEAD_SECONDS": int(max(lead, 0))}):
+            if rc != 0:
+                continue                                 # a hook that failed is ignored, its requests too
+            for line in lines:
+                m = re.fullmatch(r"delay(?:\s+(\d+))?", line.strip())
+                if not m:
+                    continue
+                n = int(m.group(1)) if m.group(1) else int(max(lead, 0))
+                if lead <= 0:
+                    log(f"[S5] hook {name} asked for a delay: refused (the save window is switched off)")
+                elif age > lead + S5_DEFER_CAP:
+                    log(f"[S5] hook {name} asked for a delay: refused (deferral cap reached)")
+                else:
+                    if n > lead:
+                        log(f"[S5] hook {name} asked for {n}s: cut to the save window ({int(lead)}s)")
+                    n = min(n, int(lead))
+                    want = max(want, n)
+                    log(f"[S5] hook {name} asked for a delay: poweroff held {n}s")
+        until = read_ts(_s5_hook_until_file())
+        if want > 0 and (until is None or now + want > until):
+            until = now + want
+            write_ts(_s5_hook_until_file(), until)
+        return (until is not None and now < until <= now + max(lead, 0) + 1), (ep if live else None)
+    except Exception as e:
+        log(f"[S5] hook delay check failed (non-fatal): {e!r}")
+        return False, None
+
+def _s5_eta(now, lead):
+    """When the pending poweroff is due, for the status-bar countdown."""
+    w = read_ts(_s5_warn_file())
+    eta = (w + lead) if w is not None else (now + lead)
+    until = read_ts(_s5_hook_until_file())
+    return max(eta, until) if until is not None else eta
+
 def s5_ready(now, lead):
     """Gate before any S5 cold poweroff. lead<=0 disables the warning (go straight to S5).
 
@@ -913,6 +1267,7 @@ def s5_ready(now, lead):
     Best-effort/fail-open: any stamp error re-warns and defers (never powers off without a
     window); a tmux scan failure yields no panes -> the episode keeps deferring, not powering
     off blind."""
+    hook_hold, hook_since = s5_hook_hold(now, lead)  # runs the s5-window-open hooks
     if lead <= 0:
         return True
     panes = set(claude_panes())
@@ -927,7 +1282,11 @@ def s5_ready(now, lead):
     # Start a fresh episode on a missing/absurd/STALE window stamp. A stamp older than the
     # window + one cycle of slack is from a PRIOR idle episode (a user came and went, or it
     # survived an S3 wake) and must never silently satisfy the gate.
-    if age is None or age < 0 or age > lead + 600:
+    # (An old stamp is NOT stale if it was written while hooks were already watching this same
+    # pending poweroff: a delay a hook was granted is what made it old. Their own 10-minute rule
+    # ends a dead episode. A stamp from before the hooks first saw it is stale as ever.)
+    same_episode = hook_since is not None and w is not None and w >= hook_since
+    if age is None or age < 0 or (age > lead + 600 and not same_episode):
         notify_claude_shutdown(lead, panes)
         _write_warned_panes(panes)
         write_ts(_s5_warn_file(), now)
@@ -942,8 +1301,8 @@ def s5_ready(now, lead):
         log(f"[S5] {len(new)} new Claude session(s) appeared — re-armed save window (>={int(lead)}s)")
         return False
 
-    if age < lead and not capped:
-        return False                                 # still inside the save window -> hold
+    if (age < lead or hook_hold) and not capped:
+        return False                                 # still inside the save window (or a hook's delay) -> hold
 
     # Window elapsed (or cap reached) and every present session has been warned -> final nudge.
     if panes:
@@ -971,6 +1330,7 @@ def handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f):
         clear_s5_warn()
         write_ts(last_active_f, now)
         notify_ha("online", "awake (escalation cancelled)", now)
+        hooks_resume("awake (escalation cancelled)")
         write_status(now, True, reason, 0, armed)   # clear the S5 countdown on the bar
         log(f"[{mode}] escalation cancelled — box in use ({reason})")
         return
@@ -996,14 +1356,13 @@ def handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f):
     lead = CFG["ESCALATE_WARN_LEAD"]                 # short save-window on the escalation path
     if not s5_ready(now, lead):
         # deferring for the (short) save-window -> surface a live S5 countdown on the status bar
-        w = read_ts(_s5_warn_file())
-        write_status(now, False, "escalating to S5", int(age), armed,
-                     s5_eta=(w + lead) if w is not None else (now + lead))
+        write_status(now, False, "escalating to S5", int(age), armed, s5_eta=_s5_eta(now, lead))
         return                          # Claude warned to save; keep escalate_pending, defer
 
     rm_f(escalate_pending_f)
     clear_s5_warn()
     notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
+    hooks_going_down("s5-final", "off-s5", "cold boot on wake", age)
     broadcast(poweroff_msg("— it stayed idle through its sleep (S3) window"))
     log(f"[ARMED] POWEROFF (S5, escalation wake, idle {int(age)}s) -> executing")
     try:
@@ -1086,6 +1445,7 @@ def main():
     # first awake cycle after a wake/boot; on a cycle that goes on to suspend it is a
     # no-op (ha_last already 'online') and the suspend branch below POSTs 'asleep-s3'.
     notify_ha("online", "awake", now)
+    hooks_resume("awake")
 
     if busy:
         clear_s5_warn()
@@ -1132,10 +1492,12 @@ def main():
     if action == "SUSPEND":
         clear_s5_warn()                           # going to S3 (lossless) -> drop any stale S5 warn
         notify_ha("asleep-s3", "instant wake (WoL -> resume in seconds)", now)
+        hooks_going_down("pre-suspend", "asleep-s3", "instant wake", idle)
         broadcast(suspend_msg(idle))
     else:
         clear_s5_warn()
         notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
+        hooks_going_down("s5-final", "off-s5", "cold boot on wake", idle)
         broadcast(poweroff_msg(f"after {_fmt_dur(idle)} of inactivity"))
     log(f"[ARMED] {action} (idle {int(idle)}s) -> executing")
     try:
