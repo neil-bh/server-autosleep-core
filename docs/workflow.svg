@@ -1,0 +1,172 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 1450" font-family="DejaVu Sans, Verdana, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Server Auto Sleep: what it decides each minute, and a worked example</title>
+  <desc id="d">Every minute a timer runs the checks. If the machine is in use it stays awake. After 30 idle minutes it suspends. With power-off turned on, a clock alarm wakes it two hours later; if it is still idle a save window opens and then it powers off. A worked example follows one quiet afternoon from the last keystroke to a wake from power-off.</desc>
+  <defs>
+    <marker id="aDark" markerWidth="11" markerHeight="11" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 Z" fill="#3a3f4b"/>
+    </marker>
+    <marker id="aSlate" markerWidth="11" markerHeight="11" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 Z" fill="#7a8492"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect x="0" y="0" width="1180" height="1450" fill="#ffffff"/>
+  <rect x="6" y="6" width="1168" height="1438" rx="14" fill="#fbfcfe" stroke="#e3e7ee"/>
+
+  <!-- title -->
+  <text x="40" y="46" font-size="25" font-weight="bold" fill="#1f2430">Server Auto Sleep: what it decides, and a worked example</text>
+  <text x="40" y="72" font-size="14.5" fill="#5b6472">The checks run once a minute. Times shown are the defaults; the power-off half runs only once you turn it on.</text>
+
+  <!-- legend -->
+  <rect x="40"  y="88" width="13" height="13" rx="3" fill="#e7f0fb" stroke="#3f78c2"/><text x="59"  y="99" font-size="12" fill="#5b6472">question</text>
+  <rect x="134" y="88" width="13" height="13" rx="3" fill="#e8f5e9" stroke="#43a047"/><text x="153" y="99" font-size="12" fill="#5b6472">stays awake</text>
+  <rect x="250" y="88" width="13" height="13" rx="3" fill="#fdecd2" stroke="#e0a23f"/><text x="269" y="99" font-size="12" fill="#5b6472">suspend (S3)</text>
+  <rect x="374" y="88" width="13" height="13" rx="3" fill="#e0f2f1" stroke="#00897b"/><text x="393" y="99" font-size="12" fill="#5b6472">save window</text>
+  <rect x="492" y="88" width="13" height="13" rx="3" fill="#e6e9ee" stroke="#7a8492"/><text x="511" y="99" font-size="12" fill="#5b6472">power off (S5)</text>
+
+  <!-- ============ SECTION 1 ============ -->
+  <text x="40" y="138" font-size="17" font-weight="bold" fill="#1f2430">1 · What it decides each minute</text>
+  <line x1="40" y1="146" x2="1140" y2="146" stroke="#e3e7ee" stroke-width="1.5"/>
+
+  <!-- A: timer -->
+  <rect x="80" y="162" width="340" height="44" rx="10" fill="#f1f3f6" stroke="#c7cdd6"/>
+  <text x="250" y="189" font-size="14.5" font-weight="bold" fill="#3a3f4b" text-anchor="middle">The timer fires, once a minute</text>
+  <line x1="250" y1="206" x2="250" y2="226" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+
+  <!-- B: in use? -->
+  <rect x="80" y="228" width="340" height="58" rx="10" fill="#e7f0fb" stroke="#3f78c2"/>
+  <text x="250" y="252" font-size="14.5" font-weight="bold" fill="#1c4f8f" text-anchor="middle">Is the machine in use?</text>
+  <text x="250" y="272" font-size="11.5" fill="#1c4f8f" text-anchor="middle">hold · SSH input · load above 6 · your checks · add-ons</text>
+  <line x1="420" y1="257" x2="518" y2="257" stroke="#7a8492" stroke-width="2" marker-end="url(#aSlate)"/>
+  <text x="468" y="250" font-size="11.5" fill="#7a8492" text-anchor="middle">yes</text>
+  <rect x="520" y="232" width="620" height="50" rx="10" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="540" y="254" font-size="14" font-weight="bold" fill="#1b5e20">Stay awake</text>
+  <text x="540" y="272" font-size="12" fill="#2e6b33">The idle clock starts again from zero. A check that cannot be read counts as in use.</text>
+  <line x1="250" y1="286" x2="250" y2="322" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <text x="262" y="308" font-size="11.5" fill="#5b6472">no</text>
+
+  <!-- C: idle >= 30m? -->
+  <rect x="80" y="324" width="340" height="58" rx="10" fill="#e7f0fb" stroke="#3f78c2"/>
+  <text x="250" y="348" font-size="14.5" font-weight="bold" fill="#1c4f8f" text-anchor="middle">Idle for 30 minutes?</text>
+  <text x="250" y="368" font-size="11.5" fill="#1c4f8f" text-anchor="middle">SUSPEND_IDLE, and 15 min clear of the last wake or boot</text>
+  <line x1="420" y1="353" x2="518" y2="353" stroke="#7a8492" stroke-width="2" marker-end="url(#aSlate)"/>
+  <text x="468" y="346" font-size="11.5" fill="#7a8492" text-anchor="middle">no</text>
+  <rect x="520" y="328" width="620" height="50" rx="10" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="540" y="350" font-size="14" font-weight="bold" fill="#1b5e20">Stay awake</text>
+  <text x="540" y="368" font-size="12" fill="#2e6b33">Not idle for long enough yet. The status bar counts down to the suspend.</text>
+  <line x1="250" y1="382" x2="250" y2="418" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <text x="262" y="404" font-size="11.5" fill="#5b6472">yes</text>
+
+  <!-- D: suspend S3 -->
+  <rect x="80" y="420" width="340" height="80" rx="10" fill="#fdecd2" stroke="#e0a23f" stroke-width="1.5"/>
+  <text x="250" y="446" font-size="15" font-weight="bold" fill="#8a5a12" text-anchor="middle">SUSPEND → S3</text>
+  <text x="250" y="467" font-size="11.5" fill="#6b5430" text-anchor="middle">use is checked once more, then pre-suspend hooks run</text>
+  <text x="250" y="485" font-size="11.5" fill="#6b5430" text-anchor="middle">and every terminal is told why it is going to sleep</text>
+  <line x1="420" y1="460" x2="518" y2="460" stroke="#7a8492" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#aSlate)"/>
+  <rect x="520" y="424" width="620" height="72" rx="10" fill="#ffffff" stroke="#d2d8e2"/>
+  <text x="540" y="447" font-size="13.5" font-weight="bold" fill="#1f2430">Power-off not turned on? The flow ends here.</text>
+  <text x="540" y="467" font-size="12" fill="#5b6472">As installed (POWEROFF_IDLE=0) the machine sleeps until a magic packet wakes it.</text>
+  <text x="540" y="485" font-size="12" fill="#5b6472">With power-off on, it also sets a clock alarm 2 hours ahead and carries on below.</text>
+  <line x1="250" y1="500" x2="250" y2="536" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+
+  <!-- E: alarm wake -->
+  <rect x="80" y="538" width="340" height="58" rx="10" fill="#e7f0fb" stroke="#3f78c2"/>
+  <text x="250" y="562" font-size="14.5" font-weight="bold" fill="#1c4f8f" text-anchor="middle">The alarm wakes it: still idle?</text>
+  <text x="250" y="582" font-size="11.5" fill="#1c4f8f" text-anchor="middle">2 hours into the sleep, the same checks run again</text>
+  <line x1="420" y1="567" x2="518" y2="567" stroke="#7a8492" stroke-width="2" marker-end="url(#aSlate)"/>
+  <text x="468" y="560" font-size="11.5" fill="#7a8492" text-anchor="middle">no</text>
+  <rect x="520" y="542" width="620" height="50" rx="10" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="540" y="564" font-size="14" font-weight="bold" fill="#1b5e20">Back to awake, nothing lost</text>
+  <text x="540" y="582" font-size="12" fill="#2e6b33">A magic packet that arrives first cancels the alarm. Resume hooks run after every wake.</text>
+  <line x1="250" y1="596" x2="250" y2="632" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <text x="262" y="618" font-size="11.5" fill="#5b6472">yes</text>
+
+  <!-- F: save window -->
+  <rect x="80" y="634" width="340" height="80" rx="10" fill="#e0f2f1" stroke="#00897b" stroke-width="1.5"/>
+  <text x="250" y="660" font-size="15" font-weight="bold" fill="#00695c" text-anchor="middle">The save window opens</text>
+  <text x="250" y="681" font-size="11.5" fill="#00695c" text-anchor="middle">s5-window-open hooks are told a power-off is coming</text>
+  <text x="250" y="699" font-size="11.5" fill="#00695c" text-anchor="middle">2 min after a sleep · 10 min if it never slept</text>
+  <line x1="250" y1="714" x2="250" y2="750" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <text x="262" y="736" font-size="11.5" fill="#5b6472">window over, still idle</text>
+
+  <!-- G: poweroff S5 -->
+  <rect x="80" y="752" width="340" height="80" rx="10" fill="#e6e9ee" stroke="#7a8492" stroke-width="1.5"/>
+  <text x="250" y="778" font-size="15" font-weight="bold" fill="#444b57" text-anchor="middle">POWER OFF → S5</text>
+  <text x="250" y="799" font-size="11.5" fill="#525a67" text-anchor="middle">s5-final hooks run, and every terminal is told</text>
+  <text x="250" y="817" font-size="11.5" fill="#525a67" text-anchor="middle">why it is powering off</text>
+  <line x1="250" y1="832" x2="250" y2="868" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+
+  <!-- H: wake -->
+  <rect x="80" y="870" width="340" height="58" rx="10" fill="#eef4fb" stroke="#3f78c2"/>
+  <text x="250" y="894" font-size="14.5" font-weight="bold" fill="#1c4f8f" text-anchor="middle">A magic packet starts a cold boot</text>
+  <text x="250" y="914" font-size="11.5" fill="#1c4f8f" text-anchor="middle">about a minute · programs start again from nothing</text>
+
+  <!-- side card: the save window -->
+  <rect x="520" y="634" width="620" height="198" rx="10" fill="#ffffff" stroke="#00897b" stroke-width="1.5"/>
+  <rect x="520" y="634" width="9" height="198" rx="4" fill="#00897b"/>
+  <text x="546" y="662" font-size="14.5" font-weight="bold" fill="#00695c">What the save window is for</text>
+  <text x="546" y="688" font-size="12.5" fill="#3a3f4b">A sleep loses nothing. A power-off ends every running program, so it is never sudden:</text>
+  <text x="546" y="714" font-size="12.5" fill="#3a3f4b">•  hooks hear about it first. The Claude Code add-on asks every session to save its work</text>
+  <text x="546" y="738" font-size="12.5" fill="#3a3f4b">•  any use during the window cancels the power-off: just connect, or set a hold</text>
+  <text x="546" y="762" font-size="12.5" fill="#3a3f4b">•  a hook can ask for more time, and the wait is capped at the window plus 30 minutes</text>
+  <text x="546" y="786" font-size="12.5" fill="#3a3f4b">•  the status bar shows the countdown to the power-off all the way through</text>
+  <line x1="546" y1="800" x2="1120" y2="800" stroke="#d9ece7"/>
+  <text x="546" y="820" font-size="12" fill="#3a6b60">Every decision is in the journal:  <tspan font-family="DejaVu Sans Mono, monospace" fill="#1f2430">journalctl -t autosleepd</tspan></text>
+
+  <!-- side note: fallback -->
+  <rect x="520" y="870" width="620" height="58" rx="10" fill="#ffffff" stroke="#d2d8e2"/>
+  <text x="540" y="893" font-size="12" fill="#5b6472">Fallback: if a suspend never takes and the machine sits idle and awake for POWEROFF_IDLE,</text>
+  <text x="540" y="911" font-size="12" fill="#5b6472">it goes to the save window (the 10-minute one) and powers off from there.</text>
+
+  <!-- ============ SECTION 2 ============ -->
+  <text x="40" y="978" font-size="17" font-weight="bold" fill="#1f2430">2 · Worked example: a quiet afternoon, with power-off turned on</text>
+  <line x1="40" y1="986" x2="1140" y2="986" stroke="#e3e7ee" stroke-width="1.5"/>
+
+  <!-- rail -->
+  <line x1="160" y1="1040" x2="160" y2="1376" stroke="#c7cdd6" stroke-width="3"/>
+
+  <!-- e1 -->
+  <circle cx="160" cy="1040" r="7" fill="#9aa3b0"/>
+  <line x1="167" y1="1040" x2="300" y2="1040" stroke="#c7cdd6" stroke-width="1.5"/>
+  <text x="140" y="1045" font-size="14" font-weight="bold" fill="#3a3f4b" text-anchor="end">14:00</text>
+  <rect x="300" y="1004" width="820" height="72" rx="10" fill="#f1f3f6" stroke="#c7cdd6"/>
+  <text x="320" y="1032" font-size="14.5" font-weight="bold" fill="#3a3f4b">You log out</text>
+  <text x="320" y="1054" font-size="12.5" fill="#5b6472">The last SSH connection closes, nothing else is in use, and the idle clock starts counting.</text>
+
+  <!-- e2 -->
+  <circle cx="160" cy="1124" r="7" fill="#e0a23f"/>
+  <line x1="167" y1="1124" x2="300" y2="1124" stroke="#c7cdd6" stroke-width="1.5"/>
+  <text x="140" y="1129" font-size="14" font-weight="bold" fill="#8a5a12" text-anchor="end">14:30</text>
+  <rect x="300" y="1088" width="820" height="72" rx="10" fill="#fdecd2" stroke="#e0a23f"/>
+  <text x="320" y="1116" font-size="14.5" font-weight="bold" fill="#8a5a12">Idle for 30 minutes: it suspends</text>
+  <text x="320" y="1137" font-size="12.5" fill="#6b5430">Every terminal gets a line saying it is going to sleep after 30 minutes of inactivity.</text>
+  <text x="320" y="1154" font-size="12.5" fill="#6b5430">It drops to a few watts and sets the clock alarm for 16:30.</text>
+
+  <!-- e3 -->
+  <circle cx="160" cy="1208" r="7" fill="#00897b"/>
+  <line x1="167" y1="1208" x2="300" y2="1208" stroke="#c7cdd6" stroke-width="1.5"/>
+  <text x="140" y="1213" font-size="14" font-weight="bold" fill="#00695c" text-anchor="end">16:30</text>
+  <rect x="300" y="1172" width="820" height="72" rx="10" fill="#e0f2f1" stroke="#00897b"/>
+  <text x="320" y="1200" font-size="14.5" font-weight="bold" fill="#00695c">The alarm wakes it, and it is still idle</text>
+  <text x="320" y="1221" font-size="12.5" fill="#00695c">Nobody has connected, so the 2-minute save window opens. Hooks are told, and the status bar</text>
+  <text x="320" y="1238" font-size="12.5" fill="#00695c">counts down to the power-off. Connecting now would cancel it.</text>
+
+  <!-- e4 -->
+  <circle cx="160" cy="1292" r="7" fill="#7a8492"/>
+  <line x1="167" y1="1292" x2="300" y2="1292" stroke="#c7cdd6" stroke-width="1.5"/>
+  <text x="140" y="1297" font-size="14" font-weight="bold" fill="#444b57" text-anchor="end">16:32</text>
+  <rect x="300" y="1256" width="820" height="72" rx="10" fill="#e6e9ee" stroke="#7a8492"/>
+  <text x="320" y="1284" font-size="14.5" font-weight="bold" fill="#444b57">The window is over: it powers off</text>
+  <text x="320" y="1305" font-size="12.5" fill="#525a67">The final hooks run, every terminal gets a line saying it is powering off, and the machine</text>
+  <text x="320" y="1322" font-size="12.5" fill="#525a67">goes to about 0 W.</text>
+
+  <!-- e5 -->
+  <circle cx="160" cy="1376" r="7" fill="#43a047"/>
+  <line x1="167" y1="1376" x2="300" y2="1376" stroke="#c7cdd6" stroke-width="1.5"/>
+  <text x="140" y="1381" font-size="14" font-weight="bold" fill="#1b5e20" text-anchor="end">18:10</text>
+  <rect x="300" y="1340" width="820" height="72" rx="10" fill="#e8f5e9" stroke="#43a047"/>
+  <text x="320" y="1368" font-size="14.5" font-weight="bold" fill="#1b5e20">You wake it</text>
+  <text x="320" y="1389" font-size="12.5" fill="#2e6b33">A magic packet starts a cold boot and it is back in about a minute. Had you sent the packet before</text>
+  <text x="320" y="1406" font-size="12.5" fill="#2e6b33">16:30 it would have been back in seconds, with everything still running.</text>
+</svg>
