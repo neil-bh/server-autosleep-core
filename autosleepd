@@ -327,15 +327,15 @@ def keepawake_active(now):
 # tools/test-contract. A change to that behaviour is a new CONTRACT_VERSION.
 CONTRACT_VERSION = 1
 CHECKS_BUDGET = 5      # s, all plug-in checks together in one pass of is_busy() (a run has two passes)
-HOOKS_BUDGET = 10      # s, all hooks together in one run of the daemon, whatever the events
+HOOKS_BUDGET = 10      # s, all 'resume' hooks together in one run of the daemon, and again for all other hooks
 KILL_WAIT = 0.5        # s to wait for a killed plug-in to go; the budgets above can run over by this much
 # Both budgets count only time spent running plug-ins, never the daemon's own work in between, so a
 # slow built-in check or push cannot use up a plug-in's time. The service kills a run after
 # TimeoutStartSec (90 s). Plug-ins at their slowest take two check passes and the hooks:
-# 2 x 5.5 + 10.5 = 21.5 s of it.
+# 2 x 5.5 + 2 x 10.5 = 32 s of it.
 HOOK_EVENTS = ("resume", "pre-suspend", "s5-window-open", "s5-final")
 _HEADER_RE = re.compile(r"^#\s*(on-error|in-save-window|timeout)\s*:(.*)$")
-_hooks_used = 0.0       # s of hook time used so far in this run (see run_hooks)
+_hooks_used = {}        # s of hook time used so far in this run, per pool (see run_hooks)
 _BUILTIN_SIGNALS = ("keepawake", "ssh", "load1")   # names a plug-in may not take in the journal line
 
 def _plugin_files(dirpath):
@@ -542,7 +542,6 @@ def run_hooks(event, extra_env=None, only=None):
     hook that runs over is killed. All hooks for all events in one run of the daemon share
     HOOKS_BUDGET seconds of running time; once that is used up the rest are skipped (rc None).
     `only` limits the run to those hook names."""
-    global _hooks_used
     results = []
     try:
         env = _plugin_env(dict(extra_env or {}, AUTOSLEEP_EVENT=event))
@@ -553,7 +552,8 @@ def run_hooks(event, extra_env=None, only=None):
                 log(f"hook {name} NOT run for {event}: {problem}")
                 results.append((name, None, []))
                 continue
-            left = HOOKS_BUDGET - _hooks_used
+            pool = "resume" if event == "resume" else "down"   # 'resume' retries (a far end that is down)
+            left = HOOKS_BUDGET - _hooks_used.get(pool, 0.0)   # must never use up the time of a power-off's hooks
             if left <= 0:
                 log(f"hook {name} skipped for {event}: no time left ({HOOKS_BUDGET}s for all hooks in a run)")
                 results.append((name, None, []))
@@ -564,7 +564,7 @@ def run_hooks(event, extra_env=None, only=None):
                 h = {"timeout": float(CFG["PLUGIN_TIMEOUT"])}
             t0 = time.monotonic()
             rc, lines, err = _run_plugin(path, [event], env, min(h["timeout"], left))
-            _hooks_used += time.monotonic() - t0
+            _hooks_used[pool] = _hooks_used.get(pool, 0.0) + time.monotonic() - t0
             if rc != 0:
                 log(f"hook {name} {event}: " + (err or f"exit {rc}"))
             results.append((name, rc, lines))
@@ -600,7 +600,12 @@ def hooks_going_down(event, state, detail, idle):
     """pre-suspend / s5-final: the machine is about to stop answering. Also forgets which hooks
     have seen 'resume', so they are told again when it is back."""
     rm_f(_hooks_resumed_file())
-    run_hooks(event, {"AUTOSLEEP_STATE": state, "AUTOSLEEP_DETAIL": detail, "AUTOSLEEP_IDLE_SECONDS": int(idle)})
+    env = {"AUTOSLEEP_STATE": state, "AUTOSLEEP_DETAIL": detail, "AUTOSLEEP_IDLE_SECONDS": int(idle)}
+    if event == "s5-final":
+        ep = read_ts(_s5_episode_file())             # set only when a save window was held for this power-off
+        if ep is not None:
+            env["AUTOSLEEP_WINDOW_AGE"] = int(max(0, time.time() - ep))
+    run_hooks(event, env)
 
 def is_busy(ignore_claude=False):
     """Returns (busy, reason, signals_str). Fail-safe: any error -> busy.
@@ -735,7 +740,8 @@ def s5_ready(now, lead):
         ep = _s5_episode(now)
         first = ep is None
         if first:
-            ep = now
+            clear_s5_warn()                          # nothing from an earlier power-off may count for this one,
+            ep = now                                 # hooks' own s5_* notes included
             write_ts(_s5_episode_file(), now)
             write_ts(_s5_until_file(), now + lead)
         write_ts(_s5_seen_file(), now)
