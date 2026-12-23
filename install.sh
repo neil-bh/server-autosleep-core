@@ -80,14 +80,17 @@ if [ ! -f "$ETC/config" ]; then
 # One KEY=VALUE per line; put a value with spaces in quotes.
 NIC=$NIC               # the interface that receives the Wake-on-LAN packet
 SUSPEND_IDLE=1800        # idle -> S3 suspend (fast to wake, a few watts)
-# Two-stage S3 -> S5. Whether a magic packet wakes this machine from S5 depends on its BIOS and
-# network card: prove a wake from BOTH S3 and S5 before you arm.
+# Two-stage S3 -> S5 (off until POWEROFF_IDLE below is set). Whether a magic packet wakes this
+# machine from S5 depends on its BIOS and network card: prove a wake from S3 before you arm, and
+# from S5 before you turn power-off on.
 ESCALATE_AFTER=7200      # S3 dwell, then RTC-wake to re-check; still idle -> S5. 0 disables escalation
 ESCALATE_GRACE=0         # extra dwell after the re-check wake before starting the S5 sequence. 0 == start
                          # at once (the is_busy check + the save-window below already give abort room)
 ESCALATE_WARN_LEAD=120   # Claude save-window on the escalation path (~2 min): short, since sessions have
                          # been idle through the whole S3 dwell. Awake-fallback keeps CLAUDE_WARN_LEAD.
-POWEROFF_IDLE=10800      # >0 enables S5 escalation; also a fallback poweroff if a suspend never took
+POWEROFF_IDLE=0          # 0 == suspend only, never power off. Set it (e.g. 10800) ONLY after a magic
+                         # packet has woken this machine from S5: >0 enables the S5 escalation above, and
+                         # is also the idle time for a fallback poweroff if a suspend never took
 RESUME_GRACE=900
 LOAD_THRESH=6.0
 SSH_IDLE_GRACE=3600      # inbound SSH connection with no received data (no keystroke/tunnel byte)
@@ -179,6 +182,6 @@ if [ "$WOL_OK" = 0 ]; then
 fi
 echo "DONE — server-autosleep is installed and ${MODE}."
 echo "  watch:   journalctl -t autosleepd -f"
-echo "  arm:     sudo touch $ETC/armed     (only after a wake from S3 and from S5 is proven)"
+echo "  arm:     sudo touch $ETC/armed     (only after a wake from S3 is proven; see README.md)"
 echo "  disarm:  sudo rm $ETC/armed"
 echo "  hold:    sudo autosleep-hold on|off|status"
