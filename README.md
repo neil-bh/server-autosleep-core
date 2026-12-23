@@ -150,6 +150,10 @@ A hold ends by itself when its time is up, so a forgotten one cannot keep the ma
 ever. It lives in `/run`, so it does not survive a reboot. A hold set during a save window
 cancels the power-off.
 
+There is one hold for the whole machine, not one per person or job. A second `on` replaces the
+time left on the first, and `off` from anyone ends it for everyone. If several jobs rely on it,
+check `status` before you turn it off.
+
 ## Settings
 
 `/etc/server-autosleep/config` holds one `KEY=VALUE` per line and is read again on every run, so a
