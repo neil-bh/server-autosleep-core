@@ -12,7 +12,7 @@ Search here before debugging.
 ## 2026-11-19: a session file saying "busy" does not mean work is happening
 - **Symptom (caught in review, before deploy):** the new busy rule would have held the box awake for up to 6 h behind a session stopped at a permission prompt.
 - **Cause:** `~/.claude/sessions/<pid>.json` sets `status: busy` and `statusUpdatedAt` when a turn starts and does not refresh them while it runs, so a turn waiting on a person looks the same as one running a long tool.
-- **Rule:** a busy session counts only if its newest activity-log row is not a `Notification`. Also: `tmux list-panes -a` lists a pane once per session showing its window, so a grouped viewer session (a web terminal attached to the same window) doubles it.
+- **Rule:** a busy status is believed only for a limited time (`CLAUDE_BUSY_MAX`, one hour), because nothing in the session file tells a waiting session from a working one. A setup with its own record of which sessions are waiting can pass them to `claude_session_count(waiting=...)` and afford a longer limit. Also: `tmux list-panes -a` lists a pane once per session showing its window, so a grouped viewer session (a web terminal attached to the same window) doubles it.
 - **Evidence:** `tools/test-claude-signal` (E2); root readback from the deployed copy (E4).
 
 ## 2026-08-16: idle-but-open Claude sessions held the box awake for days

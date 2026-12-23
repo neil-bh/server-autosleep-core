@@ -267,24 +267,24 @@ check("claude: a 'resume' hook that hangs does not use up the warning's time", (
 d.HOOKS_BUDGET = saved_b
 
 # ---------------------------------------------------------------- claude: the two checks
-def claude_home(base, age):
-    h = os.path.join(base, "home"); a = os.path.join(h, ".local/state/claude-activity")
-    os.makedirs(a, exist_ok=True); os.makedirs(os.path.join(h, ".claude/sessions"), exist_ok=True)
-    with open(os.path.join(a, "a.jsonl"), "w") as f:
-        f.write(json.dumps({"ts": time.time() - age, "ev": "Tool"}) + "\n")
+def claude_home(base, status):
+    h = os.path.join(base, "home"); sd = os.path.join(h, ".claude/sessions")
+    os.makedirs(sd, exist_ok=True)
+    with open(os.path.join(sd, "1.json"), "w") as f:      # this test process stands in for a live session
+        json.dump({"pid": os.getpid(), "status": status, "statusUpdatedAt": int((time.time() - 60) * 1000)}, f)
     with open(os.path.join(base, "config"), "a") as f:
         f.write(f"CLAUDE_USER_HOME={h}\n")
-base = claude_setup(); panes(base); claude_home(base, 30)
+base = claude_setup(); panes(base); claude_home(base, "busy")
 why, sig, early = checks()
-check("claude: a fresh event in the activity log means in use; both checks run after the built-in ones",
-      (why, sig.get("claude"), early), ("1 Claude session(s) in use (activity log / busy status)", "0/0 panes active <300s", []))
+check("claude: a live session that says busy means in use; both checks run after the built-in ones",
+      (why, sig.get("claude"), early), ("1 Claude session(s) in use (busy status)", "0/0 panes active <300s", []))
 check("claude: inside a save window both checks are left out", checks(in_window=True)[:2],
       (None, {"claude": "suppressed(S5-window)", "sess": "suppressed(S5-window)"}))
 with open(os.path.join(base, "config"), "a") as f:
-    f.write("CLAUDE_EVENT_IDLE=0\nCLAUDE_ACTIVITY_IDLE=0\n")
+    f.write("CLAUDE_SESSION_CHECK=0\nCLAUDE_ACTIVITY_IDLE=0\n")
 check("claude: each check can be switched off in the config", checks()[:2], (None, {"claude": "off", "sess": "off"}))
-base = claude_setup(); panes(base); claude_home(base, 3600)
-check("claude: an old event is not use", checks()[0], None)
+base = claude_setup(); panes(base); claude_home(base, "idle")
+check("claude: a session that says idle is not use", checks()[0], None)
 for sk in socks:
     sk.close()
 EXTRA = {}
