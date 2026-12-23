@@ -41,8 +41,7 @@ case "$1" in
     target=""
     [ -f "$S/escalate_target" ] && target=$(cat "$S/escalate_target" 2>/dev/null)
     rm -f "$S/escalate_target"
-    rm -f "$S/s5_warned_at"   # a resume ends any in-flight S5 save-window; the next S5 re-warns
-    rm -f "$S/s5_hook_until" "$S/s5_hook_episode" "$S/s5_hook_seen"   # ...and any delay a hook asked for in it
+    rm -f "$S"/s5_*           # a resume ends any pending power-off and its save window; the next one starts afresh
     rm -f "$S/hooks_resumed"  # every hook is told 'resume' again once the machine stays up
 
     # Durable resume-side audit trail (was previously silent -- the self-check report

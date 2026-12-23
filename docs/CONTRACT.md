@@ -59,6 +59,9 @@ machine in use?
 | `1` | in use: stay awake |
 | anything else, killed for running over, could not start | error |
 
+A check written in Python must catch its own errors and exit `2`: an uncaught Python error exits
+`1`, which says busy.
+
 **Output.** Blank lines are skipped. The first line of standard output is the detail shown in the journal line as
 `name=detail`, where `name` is the file name without its leading digits and extension (the whole
 file name if that short name is already taken by another check or a built-in one). When the
@@ -120,8 +123,15 @@ A hook is run with one argument, the event:
 
 Extra variables: `AUTOSLEEP_EVENT` (always); `AUTOSLEEP_DETAIL` and `AUTOSLEEP_IDLE_SECONDS` for
 `pre-suspend` and `s5-final`; `AUTOSLEEP_DETAIL` for `resume`; `AUTOSLEEP_WINDOW_AGE` (seconds
-since the hooks first saw this pending power-off) and `AUTOSLEEP_LEAD_SECONDS` (the length of the
-save window) for `s5-window-open`.
+since this power-off first became due), `AUTOSLEEP_LEAD_SECONDS` (the length of the save window)
+and `AUTOSLEEP_CAN_DELAY` (`1`, or `0` once asking for time is no use) for `s5-window-open`.
+
+**The save window.** Before any power-off the daemon waits one save window (`ESCALATE_WARN_LEAD`
+seconds after a sleep, `CLAUDE_WARN_LEAD` when the machine never suspended), with or without
+hooks, and shows the pending power-off to the hooks every cycle. With the window set to `0` there
+is no wait and no `s5-window-open` event. A hook that needs to remember something about a window
+(who it has warned, say) may keep it in a file named `s5_<something>` in `AUTOSLEEP_STATE_DIR`:
+the daemon removes every `s5_*` file there when the pending power-off ends, whichever way.
 
 **A hook can never stop the machine going down, and can slow it by seconds at most.** Each hook may
 run for `PLUGIN_TIMEOUT` (3) seconds, and all hooks in one run of the daemon, whatever the events,
@@ -142,13 +152,12 @@ delay 90
 ```
 
 `delay` asks that the power-off wait one full save window from now; `delay N` asks for `N` seconds.
-Only a hook that then exits `0` is listened to. The daemon grants it within three limits:
+Only a hook that then exits `0` is listened to. The daemon grants it within two limits:
 
-- never more than one save window (`ESCALATE_WARN_LEAD`, or `CLAUDE_WARN_LEAD` when the machine
-  never suspended) from the moment of asking; a larger `N` is cut to that;
-- not at all if the save window is set to `0`;
-- not at all once the power-off has been pending longer than one save window plus 30 minutes. So a
-  hook that asks every cycle can hold the power-off for at most two save windows plus 30 minutes.
+- never more than one save window from the moment of asking; a larger `N` is cut to that;
+- not at all once the power-off has been pending longer than one save window plus 30 minutes: it
+  then goes ahead whatever anyone asks. So a hook that asks every cycle can hold the power-off for
+  one save window plus 30 minutes, and one cycle.
 
 A hook that wants more than that should set a hold (`autosleep-hold on <hours>`), which is the
 supported way to keep the machine up.

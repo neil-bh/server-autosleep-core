@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""test-claude-signal — the "can it say NO" check for autosleepd's Claude session signal and the
-pane dedupe. Loads the daemon source as a module (nothing in it runs at import), points it at
+"""test-claude-signal — the "can it say NO" check for the Claude add-on's session signal and the
+pane dedupe. Loads the add-on's library as a module (nothing in it runs at import), points it at
 fixture files in a temp directory and checks each rule both ways. Touches nothing live."""
 import atexit, importlib.machinery, importlib.util, json, os, shutil, sys, tempfile, time
 
 sys.dont_write_bytecode = True
 here = os.path.dirname(os.path.abspath(__file__))
-loader = importlib.machinery.SourceFileLoader("autosleepd", os.path.join(here, "..", "autosleepd"))
-spec = importlib.util.spec_from_loader("autosleepd", loader)
+loader = importlib.machinery.SourceFileLoader("autosleep_claude", os.path.join(here, "..", "addons", "claude", "autosleep_claude.py"))
+spec = importlib.util.spec_from_loader("autosleep_claude", loader)
 d = importlib.util.module_from_spec(spec)
 loader.exec_module(d)
 
@@ -81,22 +81,6 @@ check("busy, prompt answered and working again -> in use", n(), 1)
 home_with({"a.jsonl": [{"ts": now - 3900, "ev": "Notification", "sid": "otherone"}]},
           {"1.json": busy(sessionId=sid + "-rest-of-id")})
 check("another session waiting does not silence this one", n(), 1)
-
-# is_busy(): the new signal is wired in, and is suppressed inside an S5 save-window
-d.keepawake_active = lambda now: False
-d.media_streaming = lambda: (False, "off")
-d.ssh_active_count = lambda grace: (0, "0")
-d.loadavg1 = lambda: 0.0
-d.claude_active_count = lambda idle: (0, "0/0")
-home_with({"a.jsonl": [{"ts": time.time() - 5, "ev": "Tool"}]})
-check("is_busy: fresh event -> busy", d.is_busy()[0], True)
-check("is_busy: same, inside an S5 save-window -> not busy", d.is_busy(ignore_claude=True)[0], False)
-check("is_busy: suppression is logged", "sess=suppressed(S5-window)" in d.is_busy(ignore_claude=True)[2], True)
-d.CFG["CLAUDE_EVENT_IDLE"] = 0
-check("is_busy: signal disabled -> not busy", d.is_busy()[0], False)
-d.CFG["CLAUDE_EVENT_IDLE"] = 600
-home_with()
-check("is_busy: nothing on disk -> idle", d.is_busy()[0], False)
 
 listing = "%1\tclaude\n%2\tbash\n%1\tclaude\n%3\tclaude\n%3\tclaude\n%4\tnode\n"
 check("pane listed twice (grouped webview session) -> one token each",

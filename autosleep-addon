@@ -10,16 +10,26 @@ set -u
 LIB="${AUTOSLEEP_ADDONS_DIR:-/usr/local/lib/server-autosleep/addons}"
 ETC="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
 die() { echo "autosleep-addon: $*" >&2; exit 1; }
-files() { ( cd "$LIB/$1" 2>/dev/null && find checks.d hooks.d -maxdepth 1 -type f 2>/dev/null | sort ); }
+files() {  # every file the add-on puts in the config directory, as checks.d/NAME or hooks.d/NAME.
+           # A *.py file in the add-on's top folder is a library: it is copied (not executable, so the
+           # daemon does not run it) into each of the two folders the add-on uses, beside its plug-ins.
+  ( cd "$LIB/$1" 2>/dev/null || exit 0
+    for sub in checks.d hooks.d; do
+      [ -n "$(find "$sub" -maxdepth 1 -type f 2>/dev/null)" ] || continue
+      find "$sub" -maxdepth 1 -type f | sort
+      for py in *.py; do [ -f "$py" ] && echo "$sub/$py"; done
+    done ) ; }
+src() {  # src ADDON FILE -> where the bundled copy of that file is
+  if [ -f "$LIB/$1/$2" ]; then echo "$LIB/$1/$2"; else echo "$LIB/$1/$(basename "$2")"; fi; }
 state() {  # on | off | changed (the installed copy differs from the bundled one)
   local f n=0 same=0
   for f in $(files "$1"); do
     n=$((n+1)); [ -f "$ETC/$f" ] || continue
-    cmp -s "$LIB/$1/$f" "$ETC/$f" && same=$((same+1)) || { echo changed; return; }
+    cmp -s "$(src "$1" "$f")" "$ETC/$f" && same=$((same+1)) || { echo changed; return; }
   done
   [ "$n" -gt 0 ] && [ "$same" -eq "$n" ] && echo on || echo off
 }
-known() { case "$1" in ""|*/*|.*) return 1 ;; esac; [ -n "$(files "$1")" ]; }
+known() { case "$1" in ""|*/*|.*) return 1 ;; esac; [ -d "$LIB/$1" ] && [ -n "$(files "$1")" ]; }
 cmd="${1:-list}"; shift || true
 case "$cmd" in
   list)
@@ -33,7 +43,8 @@ case "$cmd" in
     for n in "$@"; do
       for f in $(files "$n"); do
         if [ "$cmd" = enable ]; then
-          install -d -m 0755 "$ETC/$(dirname "$f")" && install -m 0755 "$LIB/$n/$f" "$ETC/$f" || die "could not write $ETC/$f"
+          mode=0755; case "$f" in *.py) mode=0644 ;; esac
+          install -d -m 0755 "$ETC/$(dirname "$f")" && install -m "$mode" "$(src "$n" "$f")" "$ETC/$f" || die "could not write $ETC/$f"
         else
           rm -f "$ETC/$f" || die "could not remove $ETC/$f"
         fi
