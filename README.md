@@ -147,12 +147,30 @@ sudo autosleep-hold status
 ```
 
 A hold ends by itself when its time is up, so a forgotten one cannot keep the machine awake for
-ever. It lives in `/run`, so it does not survive a reboot. A hold set during a save window
+ever. Holds live in `/run`, so they do not survive a reboot. A hold set during a save window
 cancels the power-off.
 
-There is one hold for the whole machine, not one per person or job. A second `on` replaces the
-time left on the first, and `off` from anyone ends it for everyone. If several jobs rely on it,
-check `status` before you turn it off.
+**Each hold has an owner.** The machine stays awake while any hold is in force, and `off` ends
+only your own, so one job or session cannot end another's by accident. A second `on` from the
+same owner replaces that owner's time and leaves the others alone.
+
+```bash
+sudo autosleep-hold status               # every hold, its owner and the time left
+sudo autosleep-hold on 6 --as backup     # a hold named "backup"
+sudo autosleep-hold off --as backup      # end that one
+sudo autosleep-hold off --all            # end every hold
+```
+
+Without `--as`, the owner is the first of these that is set:
+
+1. `AUTOSLEEP_HOLD_OWNER` in the environment of the shell, script or session that runs the
+   command. It is found even though `sudo` clears the environment.
+2. The name of the tmux session the command is run in.
+3. Your user name.
+
+So two tmux sessions each get their own hold with no extra typing, and a script can name its own
+with `--as`. Owners stop accidents, not people: anyone who may run the command can pass `--as`
+or `--all`.
 
 ## Settings
 

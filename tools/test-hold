@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""test-hold — holds belong to an owner. Runs the real autosleep-hold and autosleep-statusline
+against a config and state directory in a temp folder (with a fake /proc for the parent-process
+lookup and a fake tmux), and the daemon's own reading of the same files. Nothing live is touched."""
+import atexit, getpass, importlib.machinery, importlib.util, os, shutil, subprocess, sys, tempfile, time
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.abspath(__file__))
+top = os.path.join(here, "..")
+loader = importlib.machinery.SourceFileLoader("autosleepd", os.path.join(top, "autosleepd"))
+d = importlib.util.module_from_spec(importlib.util.spec_from_loader("autosleepd", loader))
+loader.exec_module(d)
+
+fails = []
+def check(name, got, want):
+    if got != want:
+        fails.append(f"{name}: got {got!r}, want {want!r}")
+
+root = tempfile.mkdtemp(prefix="autosleep-hold-")
+atexit.register(shutil.rmtree, root, ignore_errors=True)
+logs = []
+d.log = logs.append
+conf, state, proc, fakebin = (os.path.join(root, n) for n in ("conf", "state", "proc", "bin"))
+for p in (conf, state, proc, fakebin):
+    os.mkdir(p)
+with open(os.path.join(conf, "config"), "w") as f:
+    f.write(f"STATE_DIR={state}\n")
+holds_dir, old = os.path.join(state, "holds"), os.path.join(state, "keepawake")
+d.CFG.update(STATE_DIR=state, HOLDS_DIR=holds_dir, KEEPAWAKE_FILE=old)
+me = getpass.getuser()
+
+def fake_proc(chain):
+    """chain: [(pid, {env})...] from this process upwards."""
+    shutil.rmtree(proc); os.mkdir(proc)
+    for i, (pid, env) in enumerate(chain):
+        os.mkdir(os.path.join(proc, str(pid)))
+        with open(os.path.join(proc, str(pid), "environ"), "w") as f:
+            f.write("".join(f"{k}={v}\0" for k, v in env.items()))
+        parent = chain[i + 1][0] if i + 1 < len(chain) else 1
+        with open(os.path.join(proc, str(pid), "status"), "w") as f:
+            f.write(f"Name:\tx\nPPid:\t{parent}\n")
+
+def hold(*args, **env):
+    e = {"PATH": fakebin + ":" + os.environ["PATH"], "AUTOSLEEP_CONFIG_DIR": conf, "AUTOSLEEP_PROC": proc}
+    e.update(env)
+    r = subprocess.run([os.path.join(top, "autosleep-hold"), *args], env=e, capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+def files():
+    return sorted(os.listdir(holds_dir)) if os.path.isdir(holds_dir) else []
+
+def bar():
+    cache = f"/tmp/.autosleep-statusline.{os.getuid()}.cache"
+    keep = open(cache).read() if os.path.exists(cache) else None
+    try:
+        if keep is not None:
+            os.remove(cache)
+        e = {"PATH": os.environ["PATH"], "AUTOSLEEP_CONFIG_DIR": conf}
+        return subprocess.run(["bash", os.path.join(top, "autosleep-statusline")], env=e, capture_output=True, text=True).stdout
+    finally:
+        if keep is not None:
+            open(cache, "w").write(keep)
+        elif os.path.exists(cache):
+            os.remove(cache)
+
+fake_proc([(os.getpid(), {})])
+
+# ---- who owns a hold
+check("no hold: status says OFF", hold("status")[1].splitlines()[0], "keep-awake: OFF")
+hold("on", "2")
+check("with nothing else to go by, the owner is the user", files(), [me])
+hold("on", "1", "--as", "backup job/1")
+check("--as names the owner; unsafe characters become _", files(), sorted([me, "backup_job_1"]))
+hold("on", "--as", "..")
+check("a name can never start with a dot (dot files are writes in progress)", "_." in files(), True)
+hold("off", "--as", "..")
+hold("on", "inf", AUTOSLEEP_HOLD_OWNER="from-env")
+check("AUTOSLEEP_HOLD_OWNER in the environment names the owner", "from-env" in files(), True)
+fake_proc([(os.getpid(), {}), (99990, {"OTHER": "x"}), (99991, {"AUTOSLEEP_HOLD_OWNER": "from-parent", "TMUX": "/s,1,0", "TMUX_PANE": "%1"})])
+with open(os.path.join(fakebin, "tmux"), "w") as f:
+    f.write("#!/bin/sh\necho 'my session'\n")
+os.chmod(os.path.join(fakebin, "tmux"), 0o755)
+hold("on", "3")
+check("...and so does one in a parent process (sudo clears the environment)", "from-parent" in files(), True)
+fake_proc([(os.getpid(), {}), (99991, {"TMUX": "/s,1,0", "TMUX_PANE": "%1"})])
+hold("on", "3")
+check("inside tmux the owner is the tmux session", "my_session" in files(), True)
+check("--as beats the tmux session", hold("status", "--as", "zed")[1].splitlines()[0], "keep-awake: ON — 5 hold(s), you are 'zed'")
+fake_proc([(os.getpid(), {})])
+
+# ---- off ends only the caller's hold
+want = sorted([me, "backup_job_1", "from-env", "from-parent", "my_session"])
+check("five owners, five holds", files(), want)
+out = hold("off", "--as", "backup job/1")[1]
+check("off ends the named hold only", files(), sorted(set(want) - {"backup_job_1"}))
+check("...and says who still holds the machine awake", "still ON, held by: " in out and "from-env" in out, True)
+out = hold("off", "--as", "nobody")[1]
+check("off for an owner with no hold removes nothing", (files(), out.splitlines()[0]),
+      (sorted(set(want) - {"backup_job_1"}), "keep-awake: there is no hold named 'nobody'"))
+hold("off")
+check("plain off ends the caller's own", me in files(), False)
+st = hold("status", AUTOSLEEP_HOLD_OWNER="from-env")[1]
+check("status lists every hold and marks the caller's", [l.split()[0] for l in st.splitlines()[1:4]] + ["<- yours" in l for l in st.splitlines()[1:4]],
+      ["from-env", "from-parent", "my_session", True, False, False])
+check("a second on by the same owner replaces only its own time", (hold("on", "1", "--as", "from-env")[0], open(os.path.join(holds_dir, "from-env")).read().strip() != "0", len(files())), (0, True, 3))
+check("bad arguments are refused", [hold("on", "1", "2")[0], hold("off", "--all", "--as", "x")[0], hold("nonsense")[0], hold("on", "--bogus")[0]], [2, 2, 2, 2])
+
+# ---- the daemon reads the same files
+now = time.time()
+check("daemon: busy while any hold is live", (d.keepawake_active(now), d._hold_detail()), (True, "keepawake=ON(from-env,from-parent,my_session)"))
+present, exp = d.keepawake_expiry()
+check("daemon: the combined expiry is the latest hold's", (present, 3 * 3600 - 5 < exp - now < 3 * 3600 + 5), (True, True))
+d.write_ts(os.path.join(holds_dir, "from-parent"), int(now) - 10)
+check("daemon: an expired hold is swept by itself; the others stay", (d.live_holds(now), files(), len(logs)), (["from-env", "my_session"], ["from-env", "my_session"], 1))
+d.write_ts(os.path.join(holds_dir, "my_session"), 0)
+check("daemon: one hold with no end means no end", d.keepawake_expiry(), (True, 0.0))
+check("status line: a hold with no end", "Awake Hold ∞" in bar(), True)
+d.write_ts(os.path.join(holds_dir, "my_session"), int(now) + 7200 + 30)
+check("status line: the longest hold", "Awake Hold for 2h0m" in bar(), True)
+open(os.path.join(holds_dir, ".tmp.1"), "w").write("0\n")
+check("daemon: a write in progress (dot file) is not a hold", d.live_holds(now), ["from-env", "my_session"])
+os.remove(os.path.join(holds_dir, ".tmp.1"))
+
+# ---- the single flag older versions wrote
+d.write_ts(old, int(now) + 600)
+check("old flag: still keeps the machine awake", d.live_holds(now), ["from-env", "my_session", ""])
+check("old flag: status shows it", "(old flag)" in hold("status")[1], True)
+hold("off", "--as", "from-env"); hold("off", "--as", "my_session")
+check("old flag alone: busy, and the journal word is unchanged", (d.keepawake_active(now), d._hold_detail(), os.path.exists(old)), (True, "keepawake=ON", True))
+out = hold("off", "--all")[1]
+check("off --all ends every hold, the old flag too", (files(), os.path.exists(old), out.splitlines()[-2]), ([], False, "keep-awake: OFF — auto power management resumes"))
+check("no hold: the daemon is not held, the status line shows none", (d.keepawake_active(now), d.keepawake_expiry(), "Hold" in bar()), (False, (False, 0.0), False))
+hold("on", "--as", "a"); hold("on", "--as", "b")
+hold("off", "--all")
+check("off --all with only named holds", files(), [])
+
+# ---- config: HOLDS_DIR follows STATE_DIR unless set
+d.CONFIG_DIR = conf
+d.load_config()
+check("HOLDS_DIR follows STATE_DIR", d.CFG["HOLDS_DIR"], holds_dir)
+
+if os.geteuid() != 0:
+    shutil.rmtree(holds_dir)
+    os.chmod(state, 0o555)
+    rc, out = hold("on")
+    os.chmod(state, 0o755)
+    check("without write access it says to use root and sets nothing", (rc, "must run as root" in out, files()), (1, True, []))
+
+if fails:
+    print("test-hold: FAIL")
+    for f in fails:
+        print("  " + f)
+    sys.exit(1)
+print("test-hold: PASS")
