@@ -264,7 +264,6 @@ calls = []
 d.keepawake_active = lambda now: False
 d.ssh_active_count = lambda grace: (calls.append("ssh"), (0, "0"))[1]
 d.loadavg1 = lambda: (calls.append("load"), 0.0)[1]
-d.CFG["CLAUDE_ACTIVITY_IDLE"] = 0; d.CFG["CLAUDE_EVENT_IDLE"] = 0
 plugin("check", "10-early", "echo e; exit 0"); plugin("check", "60-late", "echo l; exit 0")
 check("is_busy: idle with two quiet plug-ins", d.is_busy(), (False, "idle", "early=e ssh=0 load1=0.00 late=l"))
 plugin("check", "70-ssh", "echo mine; exit 0"); plugin("check", "80-echo", "# in-save-window: skip\necho x; exit 1")
@@ -431,10 +430,24 @@ class FakeSubprocess:                                 # nothing here can suspend
     ran = []
     run = staticmethod(lambda cmd, **kw: FakeSubprocess.ran.append(cmd[:3]))
 d.subprocess, d.time = FakeSubprocess, FakeTime
+# a setting that was renamed: the old name is still read, and the new name wins wherever it is in the file
+def lead_from(text):
+    saved_dir, saved_cfg = d.CONFIG_DIR, dict(d.CFG)
+    d.CONFIG_DIR = tempfile.mkdtemp(dir=root)
+    with open(os.path.join(d.CONFIG_DIR, "config"), "w") as f:
+        f.write(text)
+    try:
+        d.load_config(); return d.CFG["POWEROFF_WARN_LEAD"]
+    finally:
+        d.CONFIG_DIR = saved_dir; d.CFG.clear(); d.CFG.update(saved_cfg)
+check("config: the old name CLAUDE_WARN_LEAD still sets the save window", lead_from("CLAUDE_WARN_LEAD=77\n"), 77)
+check("config: the new name wins when it comes first", lead_from("POWEROFF_WARN_LEAD=5\nCLAUDE_WARN_LEAD=77\n"), 5)
+check("config: the new name wins when it comes last", lead_from("CLAUDE_WARN_LEAD=77\nPOWEROFF_WARN_LEAD=5\n"), 5)
+check("config: neither name set leaves the default", lead_from("SUSPEND_IDLE=60\n"), 600)
 d.load_config = lambda: None
 d.is_busy = lambda ignore_claude=False: (False, "idle", "")
 d.CFG.update(BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER=7200,
-             ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, CLAUDE_WARN_LEAD=600, RESUME_GRACE=900)
+             ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, POWEROFF_WARN_LEAD=600, RESUME_GRACE=900)
 def daemon_run(now, armed, **stamps):
     """One run of main() at `now`; returns the events the hook saw and the commands the daemon issued."""
     d._hooks_used = {}
@@ -490,9 +503,9 @@ check("...and is gone once the power-off has been issued", os.path.exists(note),
 note = noter()
 got = [daemon_run(70000.0 + 60 * i, True, last_active=50000.0, resumed_at=50000.0)[0] for i in range(11)]
 check("awake too long: the same", (got[0], got[10], os.path.exists(note)), (["open:new"], ["open:kept", "final:kept:600"], False))
-note = noter(); d.CFG["CLAUDE_WARN_LEAD"] = 0
+note = noter(); d.CFG["POWEROFF_WARN_LEAD"] = 0
 check("save window switched off: s5-final is not told of a window", daemon_run(70000.0, True, last_active=50000.0, resumed_at=50000.0)[0], ["final:lost"])
-d.CFG["CLAUDE_WARN_LEAD"] = 600
+d.CFG["POWEROFF_WARN_LEAD"] = 600
 for label, second in (("the machine is used", dict(busy=True)), ("it is disarmed and the window is not looked at for 15 minutes", dict(gap=900))):
     note = noter()
     daemon_run(70000.0, True, last_active=50000.0, resumed_at=50000.0)

@@ -87,7 +87,7 @@ ESCALATE_AFTER=7200      # S3 dwell, then RTC-wake to re-check; still idle -> S5
 ESCALATE_GRACE=0         # extra dwell after the re-check wake before starting the S5 sequence. 0 == start
                          # at once (the is_busy check + the save-window below already give abort room)
 ESCALATE_WARN_LEAD=120   # Claude save-window on the escalation path (~2 min): short, since sessions have
-                         # been idle through the whole S3 dwell. Awake-fallback keeps CLAUDE_WARN_LEAD.
+                         # been idle through the whole S3 dwell. Awake-fallback keeps POWEROFF_WARN_LEAD.
 POWEROFF_IDLE=0          # 0 == suspend only, never power off. Set it (e.g. 10800) ONLY after a magic
                          # packet has woken this machine from S5: >0 enables the S5 escalation above, and
                          # is also the idle time for a fallback poweroff if a suspend never took
@@ -95,9 +95,9 @@ RESUME_GRACE=900
 LOAD_THRESH=6.0
 SSH_IDLE_GRACE=3600      # inbound SSH connection with no received data (no keystroke/tunnel byte)
                          # this long stops counting as "in use". 0 == any inbound SSH keeps it awake.
-CLAUDE_WARN_LEAD=600     # before an S5 cold poweroff, warn running Claude Code sessions (tmux panes
-                         # running 'claude') to save to memory, and hold S5 at least this long as a save
-                         # window (a session can also run 'autosleep-hold on' to cancel). 0 == disabled.
+POWEROFF_WARN_LEAD=600   # the save window before an S5 cold poweroff from a machine that never
+                         # suspended: hooks are told, and the poweroff waits at least this long (anyone
+                         # can run 'autosleep-hold on' to cancel it). 0 == no window.
 # Add-ons (Home Assistant, Jellyfin, Uptime Kuma) keep their settings in this file too:
 # see 'autosleep-addon list' and the README.md of each under /usr/local/lib/server-autosleep/addons.
 EOF
