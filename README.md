@@ -8,7 +8,7 @@ Auto Sleep suspends it after 30 idle minutes, so it draws a few watts and is bac
 a wake packet. If you turn the second stage on, a machine that stays idle for two more hours powers
 off completely, and a wake packet cold-boots it.
 
-![The three power states: awake, suspended (S3) and powered off (S5). An idle machine suspends after 30 minutes. With power-off turned on, a clock alarm wakes it two hours later, and if it is still idle it powers off after a short save window. A Wake-on-LAN packet wakes it from either state.](docs/states.svg)
+![The three power states: awake, suspended (S3) and powered off (S5). An idle machine suspends after 30 minutes. With power-off turned on, a clock alarm wakes it two hours later, and if it is still idle it powers off after a short save window. A Wake-on-LAN packet wakes it from either state.](docs/states.png)
 
 - **It installs log-only.** Until you arm it, it only writes what it would have done to the journal.
 - **It suspends only, as installed.** Power-off is a setting you turn on after you have proved
@@ -78,7 +78,7 @@ write a check that recognises the job.
 
 ## How it decides
 
-![The decision each minute and a worked example. If the machine is in use it stays awake. After 30 idle minutes it suspends. With power-off turned on, a clock alarm wakes it two hours later; if it is still idle a save window opens and then it powers off. The example follows one afternoon: log out at 14:00, suspend at 14:30, alarm at 16:30, power-off at 16:32, wake at 18:10.](docs/workflow.svg)
+![The decision each minute and a worked example. If the machine is in use it stays awake. After 30 idle minutes it suspends. With power-off turned on, a clock alarm wakes it two hours later; if it is still idle a save window opens and then it powers off. The example follows one afternoon: log out at 14:00, suspend at 14:30, alarm at 16:30, power-off at 16:32, wake at 18:10.](docs/workflow.png)
 
 | State | When | Power | Wake |
 |---|---|---|---|
@@ -265,6 +265,9 @@ stays switched on at the network card until the next boot.
   `.scrub-deny` list. `tools/scrub-check --all` also scans untracked files. Install it as a
   commit hook with `ln -s ../../tools/scrub-check .git/hooks/pre-commit`.
 - [docs/learnings.md](docs/learnings.md) records the bugs that shaped the design.
+- The diagrams are drawn as `docs/states.svg` and `docs/workflow.svg`. The README shows PNG copies,
+  so they look the same whatever fonts the reader has. After editing one, render it again:
+  `rsvg-convert -w 2360 docs/states.svg -o docs/states.png`.
 
 ## Licence
 
