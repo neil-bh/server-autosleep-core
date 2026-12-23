@@ -246,27 +246,20 @@ can see whether the machine went down and came back.
 
 ## Uninstall
 
-There is no uninstaller yet. To remove it by hand:
-
 ```bash
-sudo systemctl disable --now server-autosleep.timer 'server-autosleep-wol@*.service'
-sudo rm -f /etc/systemd/system/server-autosleep.service /etc/systemd/system/server-autosleep.timer \
-           /etc/systemd/system/server-autosleep-wol@.service \
-           /etc/systemd/network/10-server-autosleep-wol.link \
-           /usr/lib/systemd/system-sleep/server-autosleep \
-           /usr/local/bin/autosleepd /usr/local/bin/autosleep-hold /usr/local/bin/autosleep-statusline \
-           /usr/local/bin/autosleep-selfcheck /usr/local/bin/autosleep-addon \
-           /usr/local/bin/autosleep-kuma-suppress
-sudo rm -rf /usr/local/lib/server-autosleep /etc/server-autosleep
-sudo systemctl daemon-reload
+sudo ./uninstall.sh            # keeps /etc/server-autosleep
+sudo ./uninstall.sh --purge    # deletes it too
 ```
 
-The last `rm -rf` deletes your config and any key files you put in `/etc/server-autosleep`.
+It stops the timer and removes the programs, the units and the bundled add-ons. Without `--purge`
+it keeps your config, any key files and your own checks and hooks, so a later install picks them
+up again. It always removes the `armed` file, so a later install starts log-only. Wake-on-LAN
+stays switched on at the network card until the next boot.
 
 ## Development
 
 - `tools/check` is the gate: the syntax of every script and unit, the plug-in contract tests, the
-  add-on tests and the scrub check. It never runs the daemon and never touches the live system.
+  add-on tests, an install and uninstall into a staged folder, and the scrub check. It never runs the daemon and never touches the live system.
 - `tools/scrub-check` fails if a tracked or staged file holds a private network address, a
   hardware address, a home directory, an email address, or a word from the local, untracked
   `.scrub-deny` list. `tools/scrub-check --all` also scans untracked files. Install it as a

@@ -48,6 +48,7 @@ done < <(git ls-files -co --exclude-standard -z)
 tools/test-claude-signal || fail=1   # the Claude busy signal and pane dedupe, against fixtures (can say NO)
 tools/test-contract || fail=1        # every rule in docs/CONTRACT.md, against the real loader
 tools/test-addons || fail=1          # each bundled add-on, run by the real loader against local fakes
+tools/test-install || fail=1         # install.sh and uninstall.sh against a staged root, never the live system
 [ "$fail" -eq 0 ] || { echo "check: FAIL"; exit 1; }
 
 tools/scrub-check || { echo "check: FAIL"; exit 1; }   # nothing private in a tracked file

@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# test-install — install.sh and uninstall.sh against a staged root (--root), never the live system.
+# Checks: a new config is suspend-only and unarmed; uninstall keeps the user's config, key and
+# plug-ins but removes everything else, 'armed' included; --purge leaves nothing behind; a second
+# uninstall is harmless.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+fail=0
+ok()  { :; }
+bad() { echo "FAIL test-install: $1"; fail=1; }
+left() { ( cd "$T" && find . -mindepth 1 \( -type f -o -type l \) | sort ); }
+
+./install.sh --root "$T" --nic lo >/dev/null 2>&1 || bad "install.sh --root failed"
+E="$T/etc/server-autosleep"
+[ -x "$T/usr/local/bin/autosleepd" ] || bad "autosleepd not staged"
+grep -qE '^POWEROFF_IDLE=0([[:space:]]|$)' "$E/config" || bad "a new config is not suspend-only (POWEROFF_IDLE=0)"
+grep -qE '^NIC=lo([[:space:]]|$)' "$E/config" || bad "NIC not written to the config"
+[ ! -e "$E/armed" ] || bad "a new install is armed"
+
+# what a user adds afterwards
+touch "$E/armed"
+echo secret > "$E/jellyfin.key"
+printf '#!/bin/sh\nexit 0\n' > "$E/checks.d/20-mine"; chmod 755 "$E/checks.d/20-mine"
+echo "SUSPEND_IDLE=900" >> "$E/config"
+
+# a re-install keeps the config
+./install.sh --root "$T" --nic lo >/dev/null 2>&1 || bad "second install.sh --root failed"
+grep -q '^SUSPEND_IDLE=900' "$E/config" || bad "a re-install lost the user's config"
+
+./uninstall.sh --root "$T" >/dev/null 2>&1 || bad "uninstall.sh --root failed"
+want=$(printf '%s\n' ./etc/server-autosleep/checks.d/20-mine ./etc/server-autosleep/config ./etc/server-autosleep/jellyfin.key)
+[ "$(left)" = "$want" ] || { bad "uninstall should keep exactly the config, key and plug-in; left:"; left; }
+
+./uninstall.sh --root "$T" --purge >/dev/null 2>&1 || bad "uninstall.sh --purge failed"
+[ -z "$(left)" ] || { bad "--purge left files behind:"; left; }
+[ ! -e "$E" ] || bad "--purge left the config directory"
+
+./uninstall.sh --root "$T" --purge >/dev/null 2>&1 || bad "uninstall on an already clean root failed"
+./uninstall.sh --bogus >/dev/null 2>&1; [ $? -eq 2 ] || bad "an unknown option should exit 2"
+
+[ "$fail" -eq 0 ] && echo "test-install: PASS"
+exit "$fail"
