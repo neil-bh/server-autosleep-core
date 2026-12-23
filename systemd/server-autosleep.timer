@@ -1,5 +1,5 @@
 [Unit]
-Description=Run dell-powerd every minute
+Description=Run autosleepd every minute
 
 [Timer]
 # 60s (was 5min): the daemon must re-check a few times inside the ~2-min S5 escalation save-window

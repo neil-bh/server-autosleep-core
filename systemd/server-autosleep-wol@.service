@@ -1,0 +1,18 @@
+[Unit]
+Description=Arm Wake-on-LAN (magic packet) on %I
+# The instance name is the network interface, escaped as systemd-escape does it:
+# server-autosleep-wol@eth0.service, or server-autosleep-wol@br\x2dlan.service for br-lan.
+# %i is the escaped name (right for the device unit), %I the real interface name.
+# Belt-and-braces to the networkd .link file. Order on the device so the NIC exists.
+After=sys-subsystem-net-devices-%i.device
+BindsTo=sys-subsystem-net-devices-%i.device
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/ethtool -s %I wol g
+# Fail LOUDLY if the arm didn't take (a silently-unarmed NIC + poweroff = stranded box)
+ExecStartPost=/bin/sh -c '/usr/sbin/ethtool %I | grep -q "Wake-on: g"'
+
+[Install]
+WantedBy=multi-user.target

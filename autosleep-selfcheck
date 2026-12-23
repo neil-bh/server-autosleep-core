@@ -1,0 +1,76 @@
+#!/usr/bin/env bash
+# autosleep-selfcheck — reconstruct whether the box actually reached S3/S5 over a
+# given window, and confirm it resumed cleanly, purely from journalctl. Needs no new
+# structured logging for the suspend/poweroff-DECISION side (autosleepd already logs
+# every transition with a greppable prefix); the resume side was previously silent --
+# system-sleep-autosleep now logs via the `autosleep-sleephook` syslog tag alongside
+# this script, closing the "did it actually come back / how long was it asleep" gap.
+#
+# Usage: autosleep-selfcheck [--since "<systemd time spec>"] [--boot]
+#   --since <spec>   journalctl --since value, default "-24 hours" (e.g. "yesterday")
+#   --boot           scope to the CURRENT boot only (overrides --since)
+set -uo pipefail
+
+SINCE="-24 hours"
+BOOT_ONLY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --since) SINCE="${2:-}"; shift 2 ;;
+    --boot) BOOT_ONLY=1; shift ;;
+    *) echo "usage: autosleep-selfcheck [--since <spec>] [--boot]" >&2; exit 2 ;;
+  esac
+done
+
+if [ "$BOOT_ONLY" = "1" ]; then
+  JCTL_ARGS=(-b 0)
+  SCOPE_DESC="current boot only"
+else
+  JCTL_ARGS=(--since "$SINCE")
+  SCOPE_DESC="since $SINCE"
+fi
+
+jctl() { journalctl -t "$1" "${JCTL_ARGS[@]}" --no-pager 2>/dev/null; }
+# autosleepd's log() emits each line TWICE (a print(), captured by journald as-is,
+# AND an explicit syslog() call whose message text embeds its own "YYYY-MM-DD HH:MM:SS "
+# prefix) -- by design, not a bug here, but it double-counts naive grep -c. Filter to
+# just the syslog-tagged copy (the one WITHOUT a self-embedded date) for both display
+# and counting so each real event shows/counts once.
+jctl_dedup() { jctl "$1" | grep -vE ': [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} '; }
+
+echo "=== server-autosleep self-check ($SCOPE_DESC) ==="
+echo
+
+echo "--- Suspend/poweroff actions actually taken (autosleepd) ---"
+jctl_dedup autosleepd | grep -E '\[ARMED\] (SUSPEND|POWEROFF)' | tail -50
+echo
+
+echo "--- What it WOULD have done if unarmed (LOG-ONLY mode) ---"
+jctl_dedup autosleepd | grep -E '\[LOG-ONLY\] WOULD' | tail -20
+echo
+
+echo "--- Resumes (system-sleep-autosleep) ---"
+jctl_dedup autosleep-sleephook | tail -50
+echo
+
+echo "--- Claude save-window / S5 warn narrative ---"
+jctl_dedup autosleepd | grep -E '\[S5\]' | tail -50
+echo
+
+echo "--- wall broadcasts (what anyone logged in would have seen) ---"
+jctl_dedup autosleepd | grep -E '\[wall\]' | tail -20
+echo
+
+n_suspend=$(jctl_dedup autosleepd | grep -c '\[ARMED\] SUSPEND')
+n_poweroff=$(jctl_dedup autosleepd | grep -c '\[ARMED\] POWEROFF')
+n_resume=$(jctl_dedup autosleep-sleephook | grep -c 'resumed from')
+
+echo "=== Summary ==="
+echo "S3 suspends actioned:  $n_suspend"
+echo "S5 poweroffs actioned: $n_poweroff"
+echo "Resumes logged:        $n_resume"
+if [ "$n_suspend" -gt 0 ] && [ "$n_resume" -eq 0 ]; then
+  echo "note: suspend(s) actioned but no resume logged in this window -- either the box is still asleep, or the sleep hook isn't installed (check: ls -la /usr/lib/systemd/system-sleep/server-autosleep)."
+fi
+if [ "$n_suspend" -eq 0 ] && [ "$n_poweroff" -eq 0 ]; then
+  echo "note: no suspend/poweroff actions in this window -- either genuinely busy throughout, or check the timer is active: systemctl status server-autosleep.timer"
+fi

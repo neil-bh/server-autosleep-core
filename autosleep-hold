@@ -1,20 +1,31 @@
 #!/bin/bash
-# dell-keepawake on [hours|inf] | off | status — manual "stay awake" override.
-# dell-powerd treats the flag as "busy" so the box will not auto-suspend/-poweroff.
+# autosleep-hold on [hours|inf] | off | status — manual "stay awake" override.
+# autosleepd treats the flag as "busy" so the box will not auto-suspend/-poweroff.
 # Needed for DETACHED tmux / console / mosh jobs, which are NOT auto-detected.
 #
 # TTL: the flag now carries an EXPIRY epoch in the file. `on` defaults to a 12 h
-# horizon, after which dell-powerd auto-releases it (so a forgotten `on` can't
+# horizon, after which autosleepd auto-releases it (so a forgotten `on` can't
 # strand the box awake indefinitely). `on <hours>` sets a custom horizon;
 # `on inf` (or `on 0`) writes a never-expiring flag (use deliberately).
 #   on        -> 12 h
 #   on 8      -> 8 h
 #   on inf    -> no expiry
-F=/run/dell-power/keepawake
+CONF_DIR="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
+cfg() {  # cfg KEY DEFAULT -> the value of KEY in the config file (last one wins), else DEFAULT.
+         # Same rules as autosleepd's load_config: one word, or text in double or single quotes.
+  local line v
+  line=$(grep -E "^[[:space:]]*$1[[:space:]]*=" "$CONF_DIR/config" 2>/dev/null | tail -n 1)
+  v=$(printf '%s\n' "$line" | sed -nE \
+        -e 's/^[^=]*=[[:space:]]*"([^"]*)".*/\1/p' -e t \
+        -e "s/^[^=]*=[[:space:]]*'([^']*)'.*/\\1/p" -e t \
+        -e 's/^[^=]*=[[:space:]]*([^#[:space:]][^[:space:]]*).*/\1/p')
+  printf '%s' "${v:-$2}"
+}
+F=$(cfg KEEPAWAKE_FILE "$(cfg STATE_DIR /run/server-autosleep)/keepawake")
 DEFAULT_HOURS=12
 
 if [ "$(id -u)" != 0 ]; then
-  echo "dell-keepawake: must run as root (try: sudo dell-keepawake $*)"; exit 1
+  echo "autosleep-hold: must run as root (try: sudo autosleep-hold $*)"; exit 1
 fi
 
 # human-readable remaining time for an expiry epoch ("11h59m", "44m", or "∞")
@@ -41,7 +52,7 @@ case "${1:-status}" in
       esac
       exp=$(awk -v h="$arg" 'BEGIN{ printf "%d", systime() + h*3600 }')
     fi
-    mkdir -p /run/dell-power && printf '%s\n' "$exp" > "$F"
+    mkdir -p "$(dirname "$F")" && printf '%s\n' "$exp" > "$F"
     if [ "$exp" = "0" ]; then
       echo "keep-awake: ON (no expiry) — box will not auto-suspend until you run 'off'"
     else
@@ -56,7 +67,7 @@ case "${1:-status}" in
       exp=$(cat "$F" 2>/dev/null); case "$exp" in ''|*[!0-9]*) exp=0;; esac
       left=$(fmt_left "$exp")
       if [ "$left" = "expired" ]; then
-        echo "keep-awake: ON but EXPIRED (dell-powerd will clear it next cycle)"
+        echo "keep-awake: ON but EXPIRED (autosleepd will clear it next cycle)"
       else
         echo "keep-awake: ON ($F) — $left remaining"
       fi

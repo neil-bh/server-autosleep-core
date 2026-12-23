@@ -1,0 +1,8 @@
+# Primary WoL persistence (systemd-networkd applies this deterministically on every
+# appearance of the NIC). server-autosleep-wol@.service is the belt-and-braces backup.
+# install.sh writes this to /etc/systemd/network/ with @NIC@ replaced by the interface name.
+[Match]
+OriginalName=@NIC@
+
+[Link]
+WakeOnLan=magic

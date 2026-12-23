@@ -1,0 +1,1147 @@
+#!/usr/bin/env python3
+"""
+autosleepd — idle-based power manager for a Linux server.
+
+Run periodically (systemd timer, every minute) as a oneshot. Decides whether the
+box is "in use" and, if idle long enough, suspends (S3). Wake is via Wake-on-LAN.
+
+Power ladder (defaults; override in /etc/server-autosleep/config):
+    in use                       -> stay awake
+    idle >= SUSPEND_IDLE (30 min)-> systemctl suspend (S3, ~5-10 W, WoL-wakeable in seconds)
+       ...and, when escalation is enabled, arm an RTC alarm ESCALATE_AFTER ahead
+    RTC re-check fires, still idle-> systemctl poweroff (S5, ~0 W; WoL-wakeable, verified)
+    idle >= POWEROFF_IDLE awake  -> systemctl poweroff (fallback if a suspend never took)
+
+TWO-STAGE S3 -> S5 (enabled when POWEROFF_IDLE>0 and ESCALATE_AFTER>0):
+  S3 is fast to wake but still ~5-10 W. To reach ~0 W without losing fast daytime
+  resume, suspend to S3 first; when suspending we ALSO program the RTC to wake the
+  box ESCALATE_AFTER later. If that re-check wake finds the box still idle (after a
+  short ESCALATE_GRACE), it powers off to S5. A *user* WoL wake (which lands before
+  the RTC alarm) cancels the pending alarm and re-enters the normal fast-S3 cycle.
+  The RTC alarm doubles as a dead-man's wake: a failed WoL re-arm across S3 can
+  strand the box for at most ESCALATE_AFTER, never indefinitely.
+  Whether a magic packet wakes the box from S5 depends on its BIOS and NIC: test it from
+  both S3 and S5 before arming. Set POWEROFF_IDLE=0 to disable poweroff entirely.
+
+SAFETY MODEL
+  * LOG-ONLY by default: actions fire only if /etc/server-autosleep/armed exists. Until
+    then it just logs what it WOULD do.
+  * FAIL-SAFE BUSY: any error determining "in use" (a probe unreachable, schema
+    drift, ss missing, ...) is treated as BUSY, never idle.
+  * POST-WAKE / POST-BOOT GRACE (RESUME_GRACE): after a wake or boot, nothing
+    suspends — a fresh wake always gives you time to start. The grace is itself
+    fail-safe: a missing/absurd resumed_at stamp grants full grace, never zero.
+  * last_active is reset to now on resume (sleep hook), so a woken-but-idle box
+    re-enters cheap S3, never escalating to cold poweroff.
+  * TOCTOU: is_busy() is re-checked immediately before issuing any action.
+
+"In use" if ANY of:
+  * keep-awake flag present                      -> manual override
+  * >=1 inbound SSH connection that is "active": its socket has received data (a keystroke,
+    or a tunnelled/scp byte) within SSH_IDLE_GRACE. A connection left open but silent past
+    that — a forgotten ssh/tmux session you're not typing in — is ignored. Measured at the
+    socket via tcp_info last_data_recv: outbound traffic (tmux status redraws, command
+    output) does NOT reset it; only inbound (your input / live tunnel) does. SSH_IDLE_GRACE=0
+    restores the old "any inbound SSH == busy" rule. NOTE this is INPUT idle: anything sending
+    no inbound bytes reads idle even when "in use" — an unattended overnight job, OR a present
+    human merely reading/watching output without typing (scrolling DOES count as input). Past
+    grace such a session can suspend (and, down the ladder, power off); pin it with
+    `autosleep-hold on`.
+  * 1-min load average > LOAD_THRESH (6.0 == ~6 busy cores;
+    an idle box sits near 0, so this only trips for a genuine heavy job)
+  NOTE: a DETACHED tmux/console/mosh job, or an idle-but-connected ssh session, is NOT
+  counted — for long unattended work that must keep the box up, use `autosleep-hold on`.
+
+  Before any S5 cold poweroff (only S5 loses state; S3 resume is lossless), running Claude
+  Code sessions are warned via tmux to flush context to memory, then the poweroff is deferred
+  one cycle as a save window (CLAUDE_WARN_LEAD; see notify_claude_shutdown / s5_ready). The
+  warning is re-issued on the poweroff cycle, and a session that appears late (or was missed)
+  re-arms its own fresh window, so no session is ever powered off un-warned (capped deferral).
+
+  Right before EVERY actioned suspend/poweroff, a descriptive reason is `wall`-broadcast to all
+  logged-in terminals AND logged to the journal ("...going to SLEEP/POWERING OFF after N idle";
+  CFG['BROADCAST'], see broadcast()). This replaces systemd's vague generic poweroff wall, which
+  is suppressed via `systemctl --no-wall poweroff`.
+"""
+
+import json, os, re, time, subprocess, syslog, hmac, hashlib, base64, threading, urllib.request, glob, stat, datetime
+import pwd, socket
+
+# Where the config file, the 'armed' flag and the add-on credential files live. The environment
+# variable lets a second copy run beside the installed one (a LOG-ONLY trial with its own state).
+CONFIG_DIR = os.environ.get("AUTOSLEEP_CONFIG_DIR", "/etc/server-autosleep")
+
+CFG = {
+    "SUSPEND_IDLE": 1800,       # 30 min -> S3
+    "POWEROFF_IDLE": 0,         # 0 == poweroff DISABLED; >0 enables S5 escalation + awake fallback
+    "ESCALATE_AFTER": 7200,     # S3 dwell before the RTC re-check wake (-> maybe S5). 0 == no escalation
+    "ESCALATE_GRACE": 180,      # safety grace on the RTC re-check wake before S5 (lets a racing user abort)
+    "ESCALATE_WARN_LEAD": 120,  # Claude save-window on the ESCALATION path (2h-idle S3 -> S5). Short by
+                                # design: the sessions have been idle through the whole S3 dwell, so they
+                                # save fast. The awake-fallback poweroff keeps the longer CLAUDE_WARN_LEAD.
+                                # A session needing more time runs `autosleep-hold on` (the warning says so).
+    "RESUME_GRACE": 900,        # 15 min grace after wake/boot
+    "LOAD_THRESH": 6.0,         # 1-min loadavg above this == busy (about 6 busy cores)
+    "SSH_IDLE_GRACE": 0,        # s with no REAL inbound traffic on an SSH conn (no keystroke/tunnel byte)
+                                # after which it stops counting as "in use". 0 == disabled: any inbound
+                                # SSH == busy. See ssh_active_count for what "real" means.
+    "SSH_ACTIVE_BYTES": 200,    # bytes received per 60s below which an SSH connection is treated as
+                                # carrying NOTHING BUT KEEPALIVE, and so does not refresh SSH_IDLE_GRACE.
+                                # Measured 2026-07-30 on a real laptop link: an idle session with
+                                # ServerAliveInterval set receives exactly 36 bytes / 45 s (one 36-byte
+                                # [P.] packet per keepalive, confirmed with tcpdump) while `who -u` showed
+                                # the human idle 8h32m. 200 leaves ~4x headroom over that and still trips
+                                # on a couple of typed words. 0 == disabled (pre-2026-07-30 behaviour:
+                                # any inbound byte, keepalive included, counts as activity).
+    "CLAUDE_ACTIVITY_IDLE": 300,    # s -- a claude pane counts as "actively working" if its OWN session
+                                # transcript file was written more recently than this, even with zero
+                                # keystrokes -- catches a quiet long autonomous job (Bash/Workflow tool
+                                # calls, no typing) that ssh/load can't see. This is the exact gap
+                                # autosleep-hold exists to manually paper over. 0 == disabled.
+    "CLAUDE_EVENT_IDLE": 600,   # s -- a Claude session counts as "in use" if its activity log (written by
+                                # Claude Code hooks, one JSON line per event) has a REAL event (a prompt,
+                                # a tool call, a helper, a turn ending) newer than this, OR its session file
+                                # says status "busy" for a live process. Catches what the pane/transcript
+                                # signal above cannot: a session steered from the phone or the web terminal,
+                                # one not running in tmux, and a single long tool call that writes no
+                                # transcript row for minutes. 0 == disabled.
+    "CLAUDE_BUSY_MAX": 21600,   # s -- a "busy" session file older than this no longer counts (a hung session
+                                # must not hold the box awake for ever; a longer job uses autosleep-hold).
+    "CLAUDE_USER_HOME": "",     # whose ~/.claude and ~/.local/state/claude-activity to read. "" == the home of
+                                # every user who owns a running tmux server (see _claude_homes). Set
+                                # it if Claude Code runs outside tmux: with no tmux server nothing is seen
+    "CLAUDE_WARN_LEAD": 600,    # before any S5 cold poweroff, warn running Claude Code sessions (tmux panes
+                                # whose fg command is 'claude') to flush state to memory, and hold the
+                                # poweroff at least this long as a save window (large saves can need it;
+                                # quantised up to whole timer cycles). A session can also run
+                                # `autosleep-hold on` to cancel outright. 0 == disabled (no warn, immediate S5).
+    "BROADCAST": 1,             # 1 == wall a descriptive reason ("...going to sleep/powering off after N idle")
+                                # to every logged-in terminal right before suspend/poweroff, and log the same
+                                # text to the journal (greppable history). 0 == disabled. systemd's own generic
+                                # poweroff wall is suppressed (--no-wall) so only this descriptive one shows.
+    "HA_STATE_WEBHOOK": "",     # HA webhook URL to POST power-state transitions to; "" == disabled
+    "NIC": "",                  # wake-on-LAN interface; written by the installer, read by the sleep hook
+    "NAME": "server-autosleep", # the tag in square brackets at the start of the message typed into Claude sessions
+    "HOST": "",                 # this machine's name in messages and the Home Assistant push; "" == its hostname
+    "SERVICE_TITLE": "Server Auto Sleep",   # the name in square brackets at the start of a wall broadcast
+    "HOLD_CMD": "autosleep-hold",           # the hold command the messages tell people to run
+    "JELLYFIN_URL": "http://127.0.0.1:8096",           # Jellyfin base URL; an active playback session
+    "JELLYFIN_KEY_FILE": os.path.join(CONFIG_DIR, "jellyfin.key"),  # mode-600 file with a Jellyfin API key. Absent/
+                                                       # empty == media check OFF. Present == a playing (or
+                                                       # paused-but-loaded) Jellyfin session keeps the box awake.
+    "STATE_DIR": "/run/server-autosleep",
+    "ARMED_FILE": os.path.join(CONFIG_DIR, "armed"),
+    "KEEPAWAKE_FILE": "/run/server-autosleep/keepawake",
+    "KEEPAWAKE_TTL": 43200,     # fallback TTL (s) for a keep-awake flag with no parseable expiry stamp (12 h)
+    "STATUS_FILE": "/run/server-autosleep/status",   # compact decision snapshot for the tmux status bar (see write_status)
+    "RTC_WAKEALARM": "/sys/class/rtc/rtc0/wakealarm",
+}
+
+def load_config():
+    """Read KEY=VALUE lines from <CONFIG_DIR>/config over the defaults above. A value is one word, or
+    text in double or single quotes (for a value with spaces). A line with nothing before its comment
+    sets nothing. A missing file leaves the defaults. The shell scripts read the same file by the same
+    rules (their cfg function): change both together."""
+    path = os.path.join(CONFIG_DIR, "config")
+    seen = set()
+    if os.path.exists(path):
+        for line in open(path):
+            m = re.match(r"""\s*([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]\S*))""", line)
+            if m and m.group(1) in CFG:
+                k = m.group(1)
+                v = next(g for g in m.groups()[1:] if g is not None)
+                CFG[k] = type(CFG[k])(v) if isinstance(CFG[k], (int, float)) else v
+                seen.add(k)
+    if "STATE_DIR" in seen:             # the two files inside it follow, unless set on their own
+        for k, name in (("KEEPAWAKE_FILE", "keepawake"), ("STATUS_FILE", "status")):
+            if k not in seen:
+                CFG[k] = os.path.join(CFG["STATE_DIR"], name)
+    if not CFG["HOST"]:
+        CFG["HOST"] = socket.gethostname()
+
+def log(msg):
+    syslog.syslog(syslog.LOG_INFO, msg)
+    print(time.strftime("%Y-%m-%d %H:%M:%S"), msg, flush=True)
+
+def read_ts(path):
+    try:
+        return float(open(path).read().strip())
+    except Exception:
+        return None
+
+def write_ts(path, val):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(str(val))
+    os.replace(tmp, path)   # atomic
+
+def rm_f(path):
+    try:
+        os.remove(path)
+    except Exception:
+        pass
+
+def arm_rtc(secs):
+    """Program the RTC to wake the box `secs` from now, WITHOUT suspending (mode 'no').
+    The subsequent `systemctl suspend` then drops to S3 with this alarm pending."""
+    subprocess.run(["/usr/sbin/rtcwake", "-m", "no", "-s", str(int(secs))],
+                   check=False, timeout=15)
+
+# ---- Uptime Kuma suppression (monitors of services on this box) -------------
+KUMA_CONF = os.path.join(CONFIG_DIR, "kuma.conf")  # mode-600 creds; absent -> feature dark
+KUMA_HELPER = "/usr/local/bin/autosleep-kuma-suppress"
+
+def notify_kuma(state, now):
+    """Pause the Uptime Kuma monitors of services on this box when it goes down
+    (asleep-s3 / off-s5) and resume them when it returns (online), so they don't
+    false-alarm every idle cycle. Same discipline as notify_ha: never raises (the
+    caller also wraps it), hard-capped subprocess, deduped via /run/server-autosleep/
+    kuma_last, and completely dark unless KUMA_CONF exists. The dedup stamp only
+    advances on a CONFIRMED apply (helper rc 0), so a transient Kuma outage
+    self-heals on the next awake cycle instead of leaving a monitor stuck paused."""
+    if not os.path.exists(KUMA_CONF):
+        return                                   # not configured -> dark, no subprocess
+    if state == "online":
+        want, act = "active", "resume"
+    elif state in ("asleep-s3", "off-s5"):
+        want, act = "paused", "pause"
+    else:
+        return
+    last_f = os.path.join(CFG["STATE_DIR"], "kuma_last")
+    try:
+        if open(last_f).read().strip() == want:
+            return                               # already in the desired state -> skip
+    except Exception:
+        pass
+    try:
+        r = subprocess.run([KUMA_HELPER, act], check=False, timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        applied = (r.returncode == 0)            # 0 = applied/benign; 3 = couldn't act; 1 = partial
+        if r.stderr:
+            log(f"kuma {act}: " + r.stderr.decode(errors="replace").strip().replace("\n", " | "))
+    except Exception as e:
+        applied = False
+        log(f"kuma {act} failed (non-fatal): {type(e).__name__}")
+    if applied:
+        try:
+            tmp = last_f + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(want)
+            os.replace(tmp, last_f)
+        except Exception:
+            pass
+
+
+def notify_ha(state, detail, now):
+    """Best-effort push of the box's *intended* power state to Home Assistant, so the
+    dashboard can tell S3 (instant WoL resume) from S5 (cold boot) — a ping probe alone
+    cannot, both are unreachable. Fired right BEFORE the power action.
+
+    Hard requirements (this runs on the suspend/poweroff critical path):
+      * NEVER raises (any failure is swallowed + logged non-fatal).
+      * NEVER blocks more than ~3 s, whatever the endpoint does. The POST runs in a
+        daemon thread joined with a HARD 3 s wall-clock cap; a slow/dripping/misdirected
+        HA is simply abandoned (a daemon thread dies with this oneshot process).
+        urlopen's own `timeout=` is per-socket-op, NOT total — so the join() is the real
+        bound — and the body is read with a small length cap so a hostile/wrong endpoint
+        cannot balloon RAM. Belt: server-autosleep.service has TimeoutStartSec to SIGKILL a
+        stuck run, and the RTC dead-man alarm is already armed before the pre-suspend push.
+      * No-op unless HA_STATE_WEBHOOK is set (feature stays dark until configured).
+      * Dedup'd via /run/server-autosleep/ha_last so an awake box doesn't re-POST 'online' every
+        5-min cycle — only an actual state change POSTs. ha_last advances only on a
+        confirmed POST, so a transient HA outage self-heals on the next awake cycle.
+    """
+    # Drive the Uptime Kuma monitors of this box's services off the same transitions (guarded so
+    # a Kuma hiccup can never break this suspend/poweroff critical-path function).
+    try:
+        notify_kuma(state, now)
+    except Exception:
+        pass
+
+    url = CFG["HA_STATE_WEBHOOK"]
+    if not url:
+        return
+    last_f = os.path.join(CFG["STATE_DIR"], "ha_last")
+    try:
+        if open(last_f).read().strip() == state:
+            return                        # unchanged -> skip (matters only for periodic 'online')
+    except Exception:
+        pass                              # no/garbled stamp -> treat as changed, POST
+
+    res = {"ok": False, "err": None}
+    def _post():
+        try:
+            data = json.dumps({"state": state, "detail": detail, "ts": int(now),
+                               "host": CFG["HOST"] or socket.gethostname()}).encode()
+            req = urllib.request.Request(url, data=data, method="POST",
+                                         headers={"Content-Type": "application/json"})
+            resp = urllib.request.urlopen(req, timeout=2)
+            resp.read(256)                # bounded: the POST is delivered once urlopen returns;
+            resp.close()                  # never drain an arbitrary body (RAM + time vector)
+            res["ok"] = True
+        except Exception as e:
+            res["err"] = type(e).__name__  # class name only — never log the webhook URL
+
+    t = threading.Thread(target=_post, daemon=True)
+    t.start()
+    t.join(3)                             # HARD total wall-clock cap; abandon a slow thread
+    if res["ok"]:
+        try:
+            tmp = last_f + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(state)
+            os.replace(tmp, last_f)       # advance the dedup stamp only on a confirmed POST
+        except Exception:
+            pass
+    elif t.is_alive():
+        log("HA notify abandoned (>3s slow endpoint, non-fatal)")
+    elif res["err"]:
+        log(f"HA notify failed (non-fatal): {res['err']}")
+
+# ---- "in use" signals -------------------------------------------------------
+
+def media_streaming():
+    """(streaming:bool, detail:str). True if Jellyfin has a session with something LOADED to play —
+    playing or paused (a paused viewer resumes, and a mid-stream S3/S5 would break them). Queries
+    /Sessions with the API key in JELLYFIN_KEY_FILE, re-read each call so rotating the key needs no
+    restart. No key / empty file -> feature OFF, returns (False, 'off') with no HTTP call. RAISES on
+    transport/HTTP/parse error so is_busy() can fail OPEN: a down/unreachable Jellyfin has no stream,
+    so it must never *block* sleep (this is a bonus 'keep awake' signal, not a safety rail)."""
+    try:
+        key = open(CFG["JELLYFIN_KEY_FILE"]).read().strip()
+    except OSError:
+        key = ""
+    if not key:
+        return False, "off"
+    req = urllib.request.Request(CFG["JELLYFIN_URL"].rstrip("/") + "/Sessions",
+                                 headers={"Authorization": f'MediaBrowser Token="{key}"'})
+    data = json.load(urllib.request.urlopen(req, timeout=5))
+    playing = sum(1 for s in data if s.get("NowPlayingItem"))
+    return playing > 0, f"{playing} playing"
+
+def _ssh_state_file(): return os.path.join(CFG["STATE_DIR"], "ssh_activity")
+
+
+def ssh_active_count(grace, active_bytes=None):
+    """(active_connection_count, signal_str) for inbound SSH that should keep the box awake.
+
+    Baseline is established inbound SSH TCP connections (local port 22). With grace>0, a
+    connection is DISCOUNTED once it has gone `grace` seconds without REAL inbound traffic.
+
+    WHAT CHANGED 2026-07-30 — and why the old test was unfixably wrong. This used to discount
+    a connection only when the kernel's tcp_info.last_data_recv (ss 'lastrcv') exceeded the
+    grace, on the stated assumption that "SSH app keepalive is off here (ClientAliveInterval 0)
+    and TCP keepalives carry no data, so neither resets it". That reasoning covers keepalives
+    the SERVER sends. It does not cover `ServerAliveInterval` on the CLIENT, which is standard
+    for a long-lived tunnel (a laptop holding a RemoteForward open, for example) and puts a real
+    36-byte payload packet on the socket about once a minute. lastrcv therefore reset forever,
+    the grace could never elapse, and the box stayed awake indefinitely: measured, 0 suspends
+    and 0 poweroffs in 20 hours while `who -u` reported the human idle 8h32m.
+
+    So the test is now VOLUME, not recency. Per connection we diff `bytes_received` between
+    polls; anything at or below SSH_ACTIVE_BYTES per 60s is treated as keepalive chatter and
+    does NOT refresh the connection's last-real-activity stamp. Real use separates cleanly:
+    an idle keepalive-only link moves 36 bytes/45s, whereas a keystroke burst, an scp, or a
+    port-forward carrying traffic moves orders of magnitude more. OUTBOUND traffic (tmux
+    redraws, command output) still doesn't count, which is the original and correct intent.
+
+    Per-connection stamps persist in /run (the daemon is a fresh process each timer tick, so
+    in-memory state would be useless). Entries for closed sockets are dropped by rebuilding the
+    file from the live snapshot each poll.
+
+    FAIL-SAFE, unchanged in spirit and preserved at every new branch: everything comes from ONE
+    `ss` snapshot (each connection = one non-indented socket line + an indented tcp_info line),
+    never two invocations, so a connection opening mid-read can't cancel another's count. A
+    connection we cannot measure — no tcp_info line, unreadable counter, or simply not seen
+    before — is kept ACTIVE. An unreadable/corrupt state file degrades to "all connections
+    active" rather than letting the box sleep. Raises only if `ss` itself fails (-> caller
+    fail-safe busy)."""
+    if active_bytes is None:
+        active_bytes = CFG.get("SSH_ACTIVE_BYTES", 0)
+    out = subprocess.run(["ss", "-tineH", "state", "established", "( sport = :22 )"],
+                         capture_output=True, text=True, timeout=5).stdout
+
+    # Pair each socket header line with the indented tcp_info line that follows it.
+    socks = []          # (key, bytes_received|None, lastrcv_ms|None)
+    key = None
+    for line in out.splitlines():
+        if not line:
+            continue
+        if not line[0].isspace():
+            if key is not None:
+                socks.append((key, None, None))         # header with no tcp_info -> unmeasurable
+            m = re.search(r"\bino:(\d+)", line)          # stable per-socket identity across polls
+            key = m.group(1) if m else f"anon{len(socks)}"
+        else:
+            if key is None:
+                continue
+            b = re.search(r"bytes_received:(\d+)", line)
+            l = re.search(r"lastrcv:(\d+)", line)
+            socks.append((key, int(b.group(1)) if b else None, int(l.group(1)) if l else None))
+            key = None
+    if key is not None:
+        socks.append((key, None, None))
+
+    conns = len(socks)
+    if conns == 0:
+        rm_f(_ssh_state_file())
+        return 0, "0(conns=0)"
+    if grace <= 0:
+        return conns, f"{conns}(conns={conns},idle-discount=off)"
+    if active_bytes <= 0:      # legacy recency-only behaviour, kept as an escape hatch
+        grace_ms = grace * 1000
+        idle_n = min(sum(1 for _, _, l in socks if l is not None and l >= grace_ms), conns)
+        return conns - idle_n, f"{conns - idle_n}(conns={conns},idle>={int(grace)}s={idle_n},bytes-test=off)"
+
+    now = time.time()
+    try:
+        prev = json.loads(open(_ssh_state_file()).read())
+        if not isinstance(prev, dict):
+            prev = {}
+    except Exception:
+        prev = {}               # unreadable -> every conn looks new -> all ACTIVE (fail-safe)
+
+    state, active, idle_n, quiet = {}, 0, 0, 0
+    for k, brx, lastrcv in socks:
+        p = prev.get(k) if isinstance(prev.get(k), dict) else None
+        if brx is None or p is None:
+            real = now                      # unmeasurable or first sight -> fail-safe active
+        else:
+            dt = max(now - float(p.get("t", now)), 1.0)
+            # A counter that went backwards means the inode was recycled onto a new socket;
+            # treat it as new rather than as a huge negative delta.
+            dbytes = brx - int(p.get("b", brx))
+            budget = active_bytes * (dt / 60.0)
+            if dbytes < 0 or dbytes > budget:
+                real = now
+            else:
+                real = float(p.get("real", now))
+                quiet += 1
+        state[k] = {"b": brx if brx is not None else 0, "t": now, "real": real}
+        stale = (now - real) >= grace
+        if lastrcv is not None and lastrcv >= grace * 1000:
+            stale = True                    # belt and braces: kernel says no data at all either
+        if stale:
+            idle_n += 1
+        else:
+            active += 1
+    try:
+        write_ts(_ssh_state_file(), json.dumps(state))
+    except Exception:
+        pass                                # losing the stamp file only costs us one cautious cycle
+    return active, (f"{active}(conns={conns},idle>={int(grace)}s={idle_n},"
+                    f"keepalive-only={quiet},>{active_bytes}B/60s=active)")
+
+def loadavg1():
+    return float(open("/proc/loadavg").read().split()[0])
+
+def keepawake_expiry():
+    """Return the keep-awake flag's expiry as (present:bool, expiry_epoch:float).
+    expiry_epoch == 0.0 means a deliberate never-expire flag. A flag whose body has
+    no parseable epoch (legacy/empty file) is granted mtime + KEEPAWAKE_TTL so it
+    still self-clears. (present=False, 0.0) when no flag exists."""
+    f = CFG["KEEPAWAKE_FILE"]
+    try:
+        raw = open(f).read().strip()
+    except FileNotFoundError:
+        return False, 0.0
+    except Exception:
+        # flag exists but unreadable -> treat as present, fall back to mtime+TTL
+        raw = ""
+    if raw == "0":
+        return True, 0.0                       # explicit no-expiry sentinel
+    try:
+        return True, float(raw)
+    except ValueError:
+        try:
+            return True, os.path.getmtime(f) + CFG["KEEPAWAKE_TTL"]
+        except Exception:
+            return True, time.time() + CFG["KEEPAWAKE_TTL"]
+
+def keepawake_active(now):
+    """True if a keep-awake hold is in force. Enforces the TTL: an expired flag is
+    auto-removed (logged once) and reported inactive, so a forgotten `on` cannot
+    strand the box awake past its horizon."""
+    present, expiry = keepawake_expiry()
+    if not present:
+        return False
+    if expiry == 0.0:
+        return True                            # never-expire hold
+    if now >= expiry:
+        rm_f(CFG["KEEPAWAKE_FILE"])
+        log(f"keep-awake flag expired (TTL reached) -> auto-released; normal power management resumes")
+        return False
+    return True
+
+def is_busy(ignore_claude=False):
+    """Returns (busy, reason, signals_str). Fail-safe: any error -> busy.
+
+    ignore_claude=True skips the Claude-transcript-activity signal. The S5 poweroff path sets it
+    once a save-window is in flight (see _s5_window_active): the warning we inject into a Claude
+    pane makes that pane write its transcript, which would otherwise read as 'busy' and cancel
+    the very poweroff that sent it — an infinite re-warn loop that never sleeps. During the window
+    that activity IS the response to our warning; a session that genuinely needs the box up is
+    told to run `autosleep-hold on`, which still counts (as do human SSH input and load)."""
+    sig = {}
+    if keepawake_active(time.time()):
+        return True, "keep-awake flag set", "keepawake=ON"
+    try:
+        playing, mdetail = media_streaming(); sig["media"] = mdetail
+        if playing:
+            return True, f"media stream playing ({mdetail})", _sigstr(sig)
+    except Exception as e:
+        # Fail OPEN (like the Claude signal, unlike the rails above): an unreachable Jellyfin has
+        # no stream, so a check error must not strand the box awake. A real stream is re-detected
+        # next cycle; the box needs SUSPEND_IDLE of *continuous* idle to sleep anyway.
+        sig["media"] = f"ERR({type(e).__name__})"
+    try:
+        s, ssh_sig = ssh_active_count(CFG["SSH_IDLE_GRACE"]); sig["ssh"] = ssh_sig
+        if s > 0:
+            return True, f"{s} active inbound SSH session(s)", _sigstr(sig)
+    except Exception as e:
+        return True, f"FAIL-SAFE: ssh check errored ({e!r})", _sigstr(sig)
+    try:
+        la = loadavg1(); sig["load1"] = f"{la:.2f}"
+        if la > CFG["LOAD_THRESH"]:
+            return True, f"load {la:.2f} > {CFG['LOAD_THRESH']}", _sigstr(sig)
+    except Exception as e:
+        return True, f"FAIL-SAFE: load check errored ({e!r})", _sigstr(sig)
+    if CFG["CLAUDE_ACTIVITY_IDLE"] > 0 and not ignore_claude:
+        try:
+            n, detail = claude_active_count(CFG["CLAUDE_ACTIVITY_IDLE"]); sig["claude"] = detail
+            if n > 0:
+                return True, f"{n} Claude session(s) actively working (transcript activity)", _sigstr(sig)
+        except Exception as e:
+            # Unlike the signals above, a failure here does NOT fail-safe to busy --
+            # this signal is a bonus catch on top of ssh/load/keepawake, not a safety
+            # rail itself (autosleep-hold remains the explicit, reliable override for
+            # a long quiet job); an error just means this extra signal sits out this
+            # cycle rather than the whole idle decision defaulting to busy.
+            sig["claude"] = f"ERR({e!r})"
+    elif ignore_claude:
+        sig["claude"] = "suppressed(S5-window)"    # activity here = the response to our own warning
+    if CFG["CLAUDE_EVENT_IDLE"] > 0 and not ignore_claude:
+        # Second Claude signal, same standing as the one above: a bonus catch that fails OPEN and is
+        # suppressed inside an S5 save-window (our own warning lands as a prompt in every session,
+        # which would otherwise read as use and cancel the poweroff that sent it).
+        try:
+            n, detail = claude_session_count(CFG["CLAUDE_EVENT_IDLE"], CFG["CLAUDE_BUSY_MAX"]); sig["sess"] = detail
+            if n > 0:
+                return True, f"{n} Claude session(s) in use (activity log / busy status)", _sigstr(sig)
+        except Exception as e:
+            sig["sess"] = f"ERR({e!r})"
+    elif ignore_claude:
+        sig["sess"] = "suppressed(S5-window)"
+    return False, "idle", _sigstr(sig)
+
+def _sigstr(sig):
+    return " ".join(f"{k}={v}" for k, v in sig.items())
+
+def _reason_code(busy, reason):
+    """Map the verbose is_busy() reason to a short token for the status bar."""
+    r = reason.lower()
+    if "fail-safe" in r:  return "failsafe"
+    if "keep-awake" in r: return "keepawake"
+    if "ssh" in r:        return "ssh"
+    if r.startswith("load"): return "load"
+    if "claude session" in r: return "claude-active"
+    return "busy" if busy else "idle"
+
+def write_status(now, busy, reason, idle, armed, s5_eta=-1):
+    """Write a compact one-line decision snapshot for the tmux status bar (see
+    autosleep-statusline). Pipe-delimited, single source of truth for 'why awake':
+        VERDICT|CODE|IDLE|KEEPAWAKE_EXPIRY|SUSPEND_IDLE|POWEROFF_IDLE|ARMED|TS|S5_ETA
+    KEEPAWAKE_EXPIRY: epoch the hold lifts, 0 == never-expire hold, -1 == no hold.
+    S5_ETA: epoch the box will power off to S5 during an escalation save-window (so the bar can
+    show a live countdown), -1 == not mid-escalation.
+    Best-effort: never raises (must not perturb the power decision)."""
+    try:
+        present, expiry = keepawake_expiry()
+        ka = (expiry if present else -1)
+        line = "|".join(str(x) for x in (
+            "BUSY" if busy else "IDLE",
+            _reason_code(busy, reason),
+            int(idle),
+            int(ka),
+            int(CFG["SUSPEND_IDLE"]),
+            int(CFG["POWEROFF_IDLE"]),
+            1 if armed else 0,
+            int(now),
+            int(s5_eta),
+        ))
+        write_ts(CFG["STATUS_FILE"], line)
+    except Exception as e:
+        log(f"write_status failed (non-fatal): {e!r}")
+
+# ---- pre-S5 Claude save warning --------------------------------------------
+def _tmux_sockets():
+    """Every live tmux server socket under /tmp/tmux-*/ (one dir per uid; the 'default' socket
+    plus any custom-named ones). The daemon runs as ROOT, and a bare `tmux` only reaches the
+    CURRENT uid's socket (root's own, which usually doesn't even exist) — so each user's server
+    must be addressed explicitly with `-S <socket>`, else their Claude sessions are invisible
+    and the save-warning silently reaches nobody."""
+    socks = []
+    try:
+        dirs = glob.glob("/tmp/tmux-*")
+    except Exception:
+        return socks
+    for d in dirs:
+        try:
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                try:
+                    if stat.S_ISSOCK(os.stat(p).st_mode):
+                        socks.append(p)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return socks
+
+def claude_panes():
+    """Tokens ("<socket>\\t<pane_id>") for every tmux pane whose foreground command is EXACTLY
+    'claude' — a running Claude Code session (never a shell/editor pane) — across ALL users'
+    tmux servers. The daemon is root, so each server socket is queried explicitly via -S (see
+    _tmux_sockets); a bare `tmux` would see only root's own (usually-absent) server. [] on total
+    failure (best-effort; the caller fails open and keeps deferring rather than powering off
+    blind). A per-socket error is logged and skipped, not fatal."""
+    panes = []
+    for sock in _tmux_sockets():
+        try:
+            out = subprocess.run(["tmux", "-S", sock, "list-panes", "-a", "-F",
+                                  "#{pane_id}\t#{pane_current_command}"],
+                                 capture_output=True, text=True, timeout=5).stdout
+        except Exception as e:
+            log(f"[S5] claude-pane scan failed for {sock} ({e!r})")
+            continue
+        panes.extend(_claude_pane_tokens(sock, out))
+    return panes
+
+def _claude_pane_tokens(sock, listing):
+    """Tokens for the claude panes in one server's `list-panes -a` output, each pane ONCE.
+    `list-panes -a` prints a pane once per SESSION showing its window, and a web
+    terminal that attaches through a grouped session shows the same window again, so a pane being
+    viewed that way is listed twice. s5_ready() already put the tokens in a set, so the S5 warning was
+    never typed twice for this reason; what this fixes is every other caller seeing one pane as two
+    (the activity count and its log line), and it keeps that true for any future caller."""
+    tokens, seen = [], set()
+    for line in listing.splitlines():
+        parts = line.split("\t")
+        if len(parts) == 2 and parts[1].strip() == "claude":
+            pane_id = parts[0].strip()
+            if pane_id not in seen:
+                seen.add(pane_id)
+                tokens.append(f"{sock}\t{pane_id}")
+    return tokens
+
+_ACTIVITY_TYPES = ("user", "assistant")   # transcript rows that mean REAL work (a turn), not bookkeeping
+
+def _last_real_activity(jsonl_path):
+    """Epoch of the most recent GENUINE message (a user/assistant turn) in a Claude transcript, or
+    None. Scans only the TAIL (transcripts reach MBs) backward for the newest real row, IGNORING the
+    harness's idle bookkeeping rows (system / file-history-snapshot / permission-mode / bridge-session
+    / last-prompt / queue-operation / attachment). Those bookkeeping rows keep advancing the file's
+    mtime on an idle-but-open session, so keying on mtime (the old behaviour) made an idle session
+    read 'actively working' and held the box awake. Genuine work — interactive OR a quiet autonomous
+    tool loop — always emits user/assistant turns, so it's still caught."""
+    try:
+        with open(jsonl_path, "rb") as f:
+            f.seek(0, 2); size = f.tell()
+            f.seek(max(0, size - 131072))                       # 128 KB tail comfortably covers recent turns
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None
+    for line in reversed(lines):                                # newest first -> first real turn is the latest
+        if '"user"' not in line and '"assistant"' not in line:  # cheap skip before the JSON parse
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue                                            # partial line from the seek, or garbage
+        if row.get("type") in _ACTIVITY_TYPES and row.get("timestamp"):
+            try:
+                return datetime.datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp()
+            except (ValueError, TypeError):
+                return None
+    return None
+
+def claude_active_count(idle_thresh):
+    """(n, detail) -- n = number of claude panes whose OWN session had a REAL user/assistant turn
+    within idle_thresh seconds (see _last_real_activity), i.e. actively working even with zero
+    keystrokes. A quiet long autonomous job (a Bash/Workflow tool loop, nobody typing) reads as idle
+    to ssh_active_count/loadavg1 -- this is the signal that catches it, so `autosleep-hold` stops
+    being the only thing standing between that job and a mid-run suspend. Keys on the last real TURN,
+    NOT the transcript file mtime: an idle-but-open session still gets periodic bookkeeping writes
+    that would otherwise read as 'active' and hold the box awake indefinitely (fixed 2026-08-16).
+    Best-effort per-pane: any single pane erroring (bad cwd, no matching project dir, tmux hiccup) is
+    skipped, never fatal -- fails toward UNDER-counting (idle). This function does NOT fail-safe-busy
+    on error the way the other is_busy() blocks do -- see the caller."""
+    active = 0
+    total = 0
+    now = time.time()
+    for token in claude_panes():
+        total += 1
+        try:
+            sock, pane_id = token.split("\t", 1)
+            cwd = subprocess.run(
+                ["tmux", "-S", sock, "display-message", "-p", "-t", pane_id, "#{pane_current_path}"],
+                capture_output=True, text=True, timeout=5,
+            ).stdout.strip()
+            if not cwd:
+                continue
+            home = CFG["CLAUDE_USER_HOME"] or pwd.getpwuid(os.stat(sock).st_uid).pw_dir
+            pdir = os.path.join(home, ".claude/projects", cwd.replace("/", "-"))
+            files = glob.glob(os.path.join(pdir, "*.jsonl"))
+            if not files:
+                continue
+            newest = max(files, key=os.path.getmtime)
+            last_act = _last_real_activity(newest)
+            if last_act is not None and (now - last_act) < idle_thresh:
+                active += 1
+        except Exception:
+            continue
+    return active, f"{active}/{total} panes active <{idle_thresh}s"
+
+_EVENT_TYPES = ("UserPromptSubmit", "Tool", "SubagentStart", "SubagentStop", "Stop")
+# Activity-log events that mean a session is DOING something. Deliberately not: Notification
+# ("waiting for input" fires on an idle session), SessionStart/SessionEnd, Msg, AgentDone, and
+# PreCompact/Compact (a session can be compacted while idle). Same lesson as _last_real_activity:
+# never key on the file's mtime, only on rows that mean work.
+
+def _scan_activity_log(path):
+    """(last_real, waiting) from the tail of one activity log.
+    last_real: epoch of the newest real event (see _EVENT_TYPES), or None.
+    waiting: the short session ids ("sid") whose NEWEST row is a Notification, i.e. sessions that
+    are stopped at a permission prompt or a question, waiting for a person."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2); size = f.tell()
+            f.seek(max(0, size - 32768))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return None, set()
+    last_real, newest_ev = None, {}
+    for line in reversed(lines):                       # newest first
+        try:
+            row = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(row, dict):
+            continue
+        sid = row.get("sid")
+        if isinstance(sid, str) and sid not in newest_ev:
+            newest_ev[sid] = row.get("ev")
+        if last_real is None and row.get("ev") in _EVENT_TYPES:
+            try:
+                last_real = float(row["ts"])
+            except (KeyError, TypeError, ValueError):
+                pass
+    return last_real, {sid for sid, ev in newest_ev.items() if ev == "Notification"}
+
+def _stat_start(stat_text):
+    """Start time (clock ticks since boot) from the text of /proc/<pid>/stat: field 22, counted
+    after the LAST ')' because the command name (field 2) may itself contain spaces and brackets."""
+    return stat_text.rsplit(")", 1)[1].split()[19]
+
+def _proc_start(pid):
+    """Start time of a live process (see _stat_start), or None if there is no such process."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return _stat_start(f.read())
+    except (OSError, IndexError, ValueError, TypeError):
+        return None
+
+def _claude_homes():
+    """The home directories to look in for Claude Code session files: CLAUDE_USER_HOME if set, else
+    the home of every user who owns a running tmux server. [] on any error (the caller fails open)."""
+    if CFG["CLAUDE_USER_HOME"]:
+        return [CFG["CLAUDE_USER_HOME"]]
+    homes = []
+    for sock in _tmux_sockets():
+        try:
+            h = pwd.getpwuid(os.stat(sock).st_uid).pw_dir
+        except (OSError, KeyError):
+            continue
+        if h not in homes:
+            homes.append(h)
+    return homes
+
+def claude_session_count(event_idle, busy_max, now=None):
+    """(n, detail) -- n = Claude sessions in use by either rule:
+      * its activity log (<home>/.local/state/claude-activity/<project-id>.jsonl) has a real event
+        newer than event_idle seconds;
+      * a session file (<home>/.claude/sessions/<pid>.json) says status "busy", its process is alive
+        (and is the same process: start time matches), that status is younger than busy_max, and
+        the session is not stopped waiting for a person (its newest activity row is a Notification:
+        a permission prompt or a question keeps the turn open, so the status stays "busy", but
+        nothing is running and S3 loses nothing).
+    Stale files, dead pids and idle sessions count for nothing, so an open-but-idle session never
+    holds the box awake. Best-effort per file; like claude_active_count this does NOT fail-safe-busy."""
+    now = time.time() if now is None else now
+    homes = _claude_homes()
+    recent = 0
+    waiting = set()
+    for path in [p for h in homes for p in glob.glob(os.path.join(h, ".local/state/claude-activity", "*.jsonl"))]:
+        ts, w = _scan_activity_log(path)
+        waiting |= w
+        if ts is not None and 0 <= (now - ts) < event_idle:
+            recent += 1
+    busy = 0
+    for path in [p for h in homes for p in glob.glob(os.path.join(h, ".claude/sessions", "*.json"))]:
+        try:
+            with open(path) as f:
+                d = json.load(f)
+            if not isinstance(d, dict) or d.get("status") != "busy":
+                continue
+            start = _proc_start(d.get("pid"))
+            if start is None:
+                continue                                  # process gone: a stale file
+            if d.get("procStart") is not None and str(d["procStart"]) != start:
+                continue                                  # pid reused by another process
+            since = float(d.get("statusUpdatedAt") or d.get("updatedAt") or 0) / 1000.0
+            if busy_max > 0 and (now - since) > busy_max:
+                continue                                  # "busy" for too long to believe
+            if str(d.get("sessionId") or "")[:8] in waiting:
+                continue                                  # stopped at a prompt, waiting for a person
+            busy += 1
+        except Exception:
+            continue
+    return max(recent, busy), f"{recent} recent<{event_idle}s,{busy} busy"
+
+def notify_claude_shutdown(lead, panes=None, final=False):
+    """Best-effort: tell the given Claude Code sessions (tokens from claude_panes(); default all)
+    that the box is about to cold-boot to S5, so each can flush its working context to memory
+    and resume after the reboot. The message is sent literally (send-keys -l) then submitted
+    (Enter), addressing each pane's own tmux server via -S (root can't reach a user's server
+    otherwise). Only ever fires when the box is already heading to S5 (the user has been away a
+    long time — no risk of clobbering active typing). Never raises; time-bounded; returns the
+    count messaged.
+
+    final=True is the poweroff-cycle nudge (s5_ready's last call, seconds before the actual
+    `poweroff`) -- it used to reuse the SAME "in about {lead}" text as the window-opening warn,
+    which read as a broken promise (the window is already over by then, not "about 10 min" away).
+    final=True swaps in text describing what's actually happening: right now, not later."""
+    if panes is None:
+        panes = claude_panes()
+    host = CFG["HOST"] or socket.gethostname()
+    if final:
+        msg = (f"[{CFG['NAME']}] This box ({host}) is POWERING OFF to S5 (full cold boot) NOW "
+               "to save power — the save window has elapsed. SAVE your working state to memory "
+               "IMMEDIATELY: write the key state and next steps to your memory dir plus a MEMORY.md "
+               "pointer, so you can resume cleanly after the cold boot. If you need more time, run "
+               f"`sudo {CFG['HOLD_CMD']} on <hours>` right now — this may be your last chance before "
+               "poweroff. Wake after poweroff is via Wake-on-LAN; tmux restarts fresh.")
+    else:
+        msg = (f"[{CFG['NAME']}] This box ({host}) is about to POWER OFF to S5 (full cold boot) "
+               f"in about {_fmt_dur(lead)} to save power — it has been idle. SAVE your working state to "
+               "memory NOW: write the key state and next steps to your memory dir plus a MEMORY.md "
+               "pointer, so you can resume cleanly after the cold boot. If you need MORE time — a large "
+               f"save, or active work that must keep the box up — run `sudo {CFG['HOLD_CMD']} on <hours>` to "
+               "cancel this poweroff. Wake after poweroff is via Wake-on-LAN; tmux restarts fresh.")
+    n = 0
+    for tok in panes:
+        sock, _, pane = tok.partition("\t")
+        if not pane:
+            continue
+        try:
+            subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "-l", msg], check=False, timeout=5)
+            subprocess.run(["tmux", "-S", sock, "send-keys", "-t", pane, "Enter"], check=False, timeout=5)
+            n += 1
+        except Exception:
+            pass
+    log(f"[S5] claude-notify: messaged {n} Claude session(s) to save to memory before poweroff")
+    return n
+
+def _s5_warn_file():    return os.path.join(CFG["STATE_DIR"], "s5_warned_at")      # window-start stamp
+def _s5_panes_file():   return os.path.join(CFG["STATE_DIR"], "s5_warned_panes")   # panes warned this episode
+def _s5_episode_file(): return os.path.join(CFG["STATE_DIR"], "s5_episode_start")  # hard-cap reference
+
+def _read_warned_panes():
+    try:
+        return set(json.loads(open(_s5_panes_file()).read()))
+    except Exception:
+        return set()                                 # missing/garbled -> nothing warned yet
+
+def _write_warned_panes(panes):
+    try:
+        write_ts(_s5_panes_file(), json.dumps(sorted(panes)))
+    except Exception:
+        pass
+
+def clear_s5_warn():
+    """Drop the whole S5 save-window state (window stamp, warned-pane set, episode start) —
+    called whenever the box is busy/active again, so the NEXT distinct S5 starts a fresh
+    episode and re-warns every Claude session rather than reusing a stale window."""
+    rm_f(_s5_warn_file())
+    rm_f(_s5_panes_file())
+    rm_f(_s5_episode_file())
+
+# Beyond a fresh `lead` window, allow this much EXTRA total deferral for late-appearing sessions
+# before forcing the poweroff — so churn (sessions spawning every cycle) can't strand the box awake.
+S5_DEFER_CAP = 1800   # 30 min
+
+def _s5_window_active(now):
+    """True while an S5 save-window is in flight (Claude has been warned; the poweroff is being
+    held). During it, Claude-transcript activity is the response to OUR injected warning — not
+    independent work — so callers pass is_busy(ignore_claude=True). Without this the warning is
+    self-defeating: injecting '[server-autosleep] about to POWER OFF' into a Claude pane makes that pane
+    write its transcript, which claude_active_count() reads as 'busy', which cancels the very
+    poweroff that sent it — an infinite re-warn loop that never sleeps and burns a Claude turn
+    every cycle. A session that genuinely needs the box up is told (in the warning) to run
+    `autosleep-hold on`, which IS still counted. Bounded to the real window length so a stale
+    stamp can't suppress the signal forever."""
+    w = read_ts(_s5_warn_file())
+    if w is None:
+        return False
+    age = now - w
+    return 0 <= age <= CFG["CLAUDE_WARN_LEAD"] + S5_DEFER_CAP + 600
+
+def s5_ready(now, lead):
+    """Gate before any S5 cold poweroff. lead<=0 disables the warning (go straight to S5).
+
+    Otherwise warn running Claude sessions to flush state to memory, then hold a save window
+    before powering off. HARDENED so no session is ever powered off un-warned:
+      * First cycle of an episode: warn ALL claude panes, stamp the window, defer.
+      * Any claude pane NOT yet warned this episode (a session that started during the window,
+        or was missed/not-yet-detectable on an earlier attempt) RE-ARMS a fresh `lead` window
+        for itself — re-warning everyone — so late arrivals still get a full window.
+      * Poweroff cycle (window elapsed, every present session already warned): re-warn ALL
+        sessions one last time as a 'saving now' nudge, THEN power off.
+      * Hard cap: total deferral is bounded (lead + S5_DEFER_CAP) so session churn cannot
+        strand the box awake indefinitely; at the cap it does the final re-warn and proceeds.
+    Best-effort/fail-open: any stamp error re-warns and defers (never powers off without a
+    window); a tmux scan failure yields no panes -> the episode keeps deferring, not powering
+    off blind."""
+    if lead <= 0:
+        return True
+    panes = set(claude_panes())
+    warned = _read_warned_panes()
+    new = panes - warned                             # claude sessions not yet warned this episode
+    w = read_ts(_s5_warn_file())
+    age = (now - w) if w is not None else None
+    ep = read_ts(_s5_episode_file())
+    # Hard ceiling so a box where new claude panes keep appearing every cycle still powers off.
+    capped = ep is not None and 0 <= (now - ep) and (now - ep) > lead + S5_DEFER_CAP
+
+    # Start a fresh episode on a missing/absurd/STALE window stamp. A stamp older than the
+    # window + one cycle of slack is from a PRIOR idle episode (a user came and went, or it
+    # survived an S3 wake) and must never silently satisfy the gate.
+    if age is None or age < 0 or age > lead + 600:
+        notify_claude_shutdown(lead, panes)
+        _write_warned_panes(panes)
+        write_ts(_s5_warn_file(), now)
+        write_ts(_s5_episode_file(), now)
+        log(f"[S5] warned Claude session(s) to save; deferring poweroff for a save window (>={int(lead)}s)")
+        return False
+
+    if new and not capped:                           # a not-yet-warned session is present -> re-arm
+        notify_claude_shutdown(lead, panes)          # re-warn all (the new one + a re-nudge to the rest)
+        _write_warned_panes(warned | panes)
+        write_ts(_s5_warn_file(), now)               # restart the window so the new session gets a full one
+        log(f"[S5] {len(new)} new Claude session(s) appeared — re-armed save window (>={int(lead)}s)")
+        return False
+
+    if age < lead and not capped:
+        return False                                 # still inside the save window -> hold
+
+    # Window elapsed (or cap reached) and every present session has been warned -> final nudge.
+    if panes:
+        notify_claude_shutdown(lead, panes, final=True)
+        tag = " (deferral cap reached)" if capped else ""
+        log(f"[S5] re-warned {len(panes)} Claude session(s) on the poweroff cycle (final save nudge){tag} -> proceeding to S5")
+    return True
+
+# ---- escalation (S3 -> S5) --------------------------------------------------
+def handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f):
+    """We woke from the server-autosleep RTC re-check alarm during S3 (the sleep hook left an
+    'escalate_pending' stamp). Honour a short grace so a racing user WoL can abort,
+    then if STILL idle, power off to S5. Any sign of use cancels and stays awake."""
+    age = now - ep
+    if ep > now + 60 or age < 0:        # bad/absurd stamp -> grant full grace, never act early
+        age = 0
+    grace = CFG["ESCALATE_GRACE"]
+    iw = _s5_window_active(now)          # in a save-window, Claude activity is our warning's echo (see is_busy)
+    busy, reason, sigs = is_busy(ignore_claude=iw)
+    log(f"[{mode}] escalation-wake: {'BUSY' if busy else 'idle'}: {reason} | {sigs} "
+        f"| age={int(age)}s grace={grace}s")
+
+    if busy:                            # user/work showed up -> cancel escalation, resume normal cycle
+        rm_f(escalate_pending_f)
+        clear_s5_warn()
+        write_ts(last_active_f, now)
+        notify_ha("online", "awake (escalation cancelled)", now)
+        write_status(now, True, reason, 0, armed)   # clear the S5 countdown on the bar
+        log(f"[{mode}] escalation cancelled — box in use ({reason})")
+        return
+    if age < grace:
+        write_status(now, False, "escalating to S5", int(age), armed, s5_eta=now + (grace - age) + CFG["ESCALATE_WARN_LEAD"])
+        return                          # hold through the short safety grace
+
+    if not armed:
+        log(f"[LOG-ONLY] WOULD POWEROFF (escalation wake, still idle after {int(age)}s)")
+        rm_f(escalate_pending_f)
+        write_ts(last_active_f, now)
+        return
+
+    busy2, reason2, _ = is_busy(ignore_claude=iw)   # TOCTOU re-check immediately before acting
+    if busy2:
+        rm_f(escalate_pending_f)
+        clear_s5_warn()
+        write_ts(last_active_f, now)
+        write_status(now, True, reason2, 0, armed)  # clear the S5 countdown on the bar
+        log(f"[ARMED] POWEROFF aborted — became busy: {reason2}")
+        return
+
+    lead = CFG["ESCALATE_WARN_LEAD"]                 # short save-window on the escalation path
+    if not s5_ready(now, lead):
+        # deferring for the (short) save-window -> surface a live S5 countdown on the status bar
+        w = read_ts(_s5_warn_file())
+        write_status(now, False, "escalating to S5", int(age), armed,
+                     s5_eta=(w + lead) if w is not None else (now + lead))
+        return                          # Claude warned to save; keep escalate_pending, defer
+
+    rm_f(escalate_pending_f)
+    clear_s5_warn()
+    notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
+    broadcast(poweroff_msg("— it stayed idle through its sleep (S3) window"))
+    log(f"[ARMED] POWEROFF (S5, escalation wake, idle {int(age)}s) -> executing")
+    try:
+        subprocess.run(["systemctl", "--no-wall", "poweroff"], check=False, timeout=30)
+    except Exception as e:
+        log(f"[ARMED] POWEROFF command errored: {e!r}")
+
+# ---- descriptive sleep/poweroff broadcast ----------------------------------
+def _fmt_dur(secs):
+    """Humanise a second count for the broadcast text: '27 min', '1h05m', '2h30m'."""
+    secs = max(0, int(secs))
+    if secs < 3600:
+        return f"{secs // 60} min"
+    h, m = divmod(secs // 60, 60)
+    return f"{h}h{m:02d}m"
+
+def broadcast(msg):
+    """Tell every logged-in terminal WHY the box is about to sleep/power off, and record the
+    same line in the journal so it's greppable later (journalctl -t autosleepd | grep wall).
+    Sent via `wall` right before the power action — this is what replaces systemd's vague
+    'system is going down for poweroff' (suppressed via --no-wall). Best-effort: never raises,
+    time-bounded; runs as root (the service) so it reaches all ttys incl. SSH/tmux login shells.
+    No-op when CFG['BROADCAST'] is 0."""
+    if not CFG["BROADCAST"]:
+        return
+    log(f"[wall] {msg}")                       # journal copy = the 'in the logs/history' record
+    try:
+        subprocess.run(["/usr/bin/wall", msg], check=False, timeout=10)
+    except Exception as e:
+        log(f"[wall] broadcast failed (non-fatal): {e!r}")
+
+def suspend_msg(idle):
+    return (f"[{CFG['SERVICE_TITLE']}] This system is going to SLEEP (suspend-to-RAM / S3) "
+            f"after {_fmt_dur(idle)} of inactivity. It wakes in seconds on Wake-on-LAN or SSH — "
+            "your tmux session survives, so just reconnect.")
+
+def poweroff_msg(reason):
+    return (f"[{CFG['SERVICE_TITLE']}] This system is POWERING OFF (full shutdown / S5) "
+            f"{reason}. Wake it with Wake-on-LAN (~1 min cold boot); tmux restarts fresh, so save "
+            "anything unsaved.")
+
+# ---- main decision ----------------------------------------------------------
+def main():
+    load_config()
+    os.makedirs(CFG["STATE_DIR"], exist_ok=True)
+    last_active_f = os.path.join(CFG["STATE_DIR"], "last_active")
+    resumed_f = os.path.join(CFG["STATE_DIR"], "resumed_at")
+    escalate_pending_f = os.path.join(CFG["STATE_DIR"], "escalate_pending")
+    now = time.time()
+
+    armed = os.path.exists(CFG["ARMED_FILE"])
+    mode = "ARMED" if armed else "LOG-ONLY"
+
+    # Escalation wake (RTC re-check fired during S3) takes priority over the normal
+    # idle ladder — its own short-grace/poweroff decision is self-contained.
+    ep = read_ts(escalate_pending_f)
+    if ep is not None:
+        handle_escalation(ep, now, armed, mode, last_active_f, escalate_pending_f)
+        return
+
+    last_active = read_ts(last_active_f)
+    if last_active is None:                       # fresh boot (/run cleared)
+        last_active = now
+        write_ts(last_active_f, now)
+        write_ts(resumed_f, now)                  # boot grace
+
+    resumed_at = read_ts(resumed_f)
+    if resumed_at is None or resumed_at > now + 60 or (now - resumed_at) > 86400:
+        resumed_at = now                          # fail-safe: grant full grace on bad/absent stamp
+        write_ts(resumed_f, now)
+
+    iw = _s5_window_active(now)                   # in a save-window, ignore Claude activity (our warning's echo)
+    busy, reason, sigs = is_busy(ignore_claude=iw)
+    idle = now - last_active
+    write_status(now, busy, reason, idle, armed)  # snapshot for the tmux status bar
+    log(f"[{mode}] {'BUSY' if busy else 'idle'}: {reason} | {sigs} | idle={int(idle)}s "
+        f"grace_left={int(max(0, CFG['RESUME_GRACE'] - (now - resumed_at)))}s")
+
+    # Mark the box online for the dashboard. Dedup'd, so this only actually POSTs on the
+    # first awake cycle after a wake/boot; on a cycle that goes on to suspend it is a
+    # no-op (ha_last already 'online') and the suspend branch below POSTs 'asleep-s3'.
+    notify_ha("online", "awake", now)
+
+    if busy:
+        clear_s5_warn()
+        write_ts(last_active_f, now)
+        return
+
+    if (CFG["RESUME_GRACE"] - (now - resumed_at)) > 0:
+        clear_s5_warn()                           # a fresh wake/boot ends any prior S5 episode
+        return                                    # in post-wake/boot grace -> hold
+
+    # POWEROFF here is the *awake-too-long* fallback (a suspend never took). The normal
+    # S5 path is the escalation wake; with POWEROFF_IDLE>SUSPEND_IDLE, SUSPEND wins first.
+    escalate = CFG["POWEROFF_IDLE"] > 0 and CFG["ESCALATE_AFTER"] > 0
+    if CFG["POWEROFF_IDLE"] > 0 and idle >= CFG["POWEROFF_IDLE"]:
+        action, cmd = "POWEROFF", ["systemctl", "--no-wall", "poweroff"]  # --no-wall: our broadcast() replaces the generic one
+    elif idle >= CFG["SUSPEND_IDLE"]:
+        action, cmd = "SUSPEND", ["systemctl", "suspend"]
+    else:
+        clear_s5_warn()                           # not heading to S5 this episode
+        return                                    # idle but below suspend threshold
+
+    if not armed:
+        extra = f" (+RTC re-check in {CFG['ESCALATE_AFTER']}s -> maybe S5)" if action == "SUSPEND" and escalate else ""
+        log(f"[LOG-ONLY] WOULD {action} (idle {int(idle)}s){extra}")
+        return
+
+    busy2, reason2, _ = is_busy(ignore_claude=iw) # TOCTOU re-check right before acting
+    if busy2:
+        clear_s5_warn()
+        log(f"[ARMED] {action} aborted — became busy: {reason2}")
+        write_ts(last_active_f, now)
+        return
+
+    if action == "POWEROFF" and not s5_ready(now, CFG["CLAUDE_WARN_LEAD"]):
+        return                                    # Claude warned to save; defer awake-fallback S5 one cycle
+
+    if action == "SUSPEND" and escalate:
+        # Program the RTC to wake us for an S5 re-check, and mark the suspend so the
+        # resume hook can tell an RTC re-check wake from an early user WoL wake.
+        write_ts(os.path.join(CFG["STATE_DIR"], "escalate_target"), now + CFG["ESCALATE_AFTER"])
+        arm_rtc(CFG["ESCALATE_AFTER"])
+        log(f"[ARMED] armed RTC re-check in {CFG['ESCALATE_AFTER']}s (escalate to S5 if still idle)")
+
+    if action == "SUSPEND":
+        clear_s5_warn()                           # going to S3 (lossless) -> drop any stale S5 warn
+        notify_ha("asleep-s3", "instant wake (WoL -> resume in seconds)", now)
+        broadcast(suspend_msg(idle))
+    else:
+        clear_s5_warn()
+        notify_ha("off-s5", "cold boot on wake (WoL -> ~1 min POST)", now)
+        broadcast(poweroff_msg(f"after {_fmt_dur(idle)} of inactivity"))
+    log(f"[ARMED] {action} (idle {int(idle)}s) -> executing")
+    try:
+        subprocess.run(cmd, check=False, timeout=30)
+    except Exception as e:
+        log(f"[ARMED] {action} command errored: {e!r}")
+
+if __name__ == "__main__":
+    main()
