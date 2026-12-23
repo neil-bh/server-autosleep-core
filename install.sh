@@ -73,7 +73,7 @@ install -d "$ROOT/usr/lib/systemd/system-sleep"
 install -m 0755 "$SRC/systemd/system-sleep-autosleep" "$ROOT/usr/lib/systemd/system-sleep/server-autosleep"
 
 echo "== config dir (NO 'armed' file -> stays LOG-ONLY) =="
-install -d -m 0755 "$ETC"
+install -d -m 0755 "$ETC" "$ETC/checks.d" "$ETC/hooks.d"   # plug-ins: see docs/CONTRACT.md
 if [ ! -f "$ETC/config" ]; then
   cat > "$ETC/config" <<EOF
 # server-autosleep config — overrides the defaults in autosleepd (re-read each run).
