@@ -51,7 +51,8 @@ fi
 # same config they read. AUTOSLEEP_STATE_DIR overrides it.
 S="${AUTOSLEEP_STATE_DIR:-$(cfg STATE_DIR /run/server-autosleep)}"
 STATUS=$(cfg STATUS_FILE "$S/status")
-KEEPAWAKE=$(cfg KEEPAWAKE_FILE "$S/keepawake")
+KEEPAWAKE=$(cfg KEEPAWAKE_FILE "$S/keepawake")   # the single flag older versions wrote
+HOLDS=$(cfg HOLDS_DIR "$S/holds")                # one file per hold, named after its owner
 LAST_ACTIVE=$S/last_active
 
 # integer-safe helpers ------------------------------------------------------
@@ -69,15 +70,24 @@ fmt() {  # seconds -> "11h59m" / "44m" / "30s"
 # Each state renders as a BADGE (own dark bg + coloured fg) so it stays legible on the
 # green status bar; the caller appends #[default] to reset for the separator.
 compute() {
-  # --- awake hold (live flag; the authoritative "won't sleep" signal) ------
-  if [ -e "$KEEPAWAKE" ]; then
-    local raw left
-    raw=$(cat "$KEEPAWAKE" 2>/dev/null)
-    if [ "$raw" = "0" ]; then                        # "0" == deliberate never-expire hold
+  # --- awake hold (live files; the authoritative "won't sleep" signal). Several owners can each
+  #     have a hold: show the one that lasts longest. ------------------------------------------
+  local f raw held=0 inf=0 best=0
+  for f in "$HOLDS"/* "$KEEPAWAKE"; do
+    [ -f "$f" ] || continue
+    raw=$(head -c 32 "$f" 2>/dev/null | tr -d '[:space:]'); raw=${raw%%.*}
+    if [ "$raw" = "0" ]; then held=1; inf=1                  # "0" == deliberate never-expire hold
+    elif is_int "$raw"; then
+      [ "$raw" -gt "$now" ] || continue                      # expired but not yet swept
+      held=1; [ "$raw" -gt "$best" ] && best=$raw
+    else held=1                                              # no stamp: the daemon gives it a TTL
+    fi
+  done
+  if [ "$held" = 1 ]; then
+    if [ "$inf" = 1 ]; then
       printf '%s' "#[bg=colour235,fg=colour214,bold] $ICON Awake Hold ∞ "
     else
-      if is_int "$raw"; then left=$(( raw - now )); else left=0; fi
-      [ "$left" -lt 0 ] && left=0                    # expired but not yet swept
+      local left=$(( best - now )); [ "$left" -lt 0 ] && left=0
       printf '%s' "#[bg=colour235,fg=colour214,bold] $ICON Awake Hold for $(fmt "$left") "
     fi
     return

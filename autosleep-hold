@@ -1,15 +1,23 @@
 #!/bin/bash
-# autosleep-hold on [hours|inf] | off | status — manual "stay awake" override.
-# autosleepd treats the flag as "busy" so the box will not auto-suspend/-poweroff.
-# Needed for DETACHED tmux / console / mosh jobs, which are NOT auto-detected.
+# autosleep-hold on [hours|inf] [--as NAME] | off [--as NAME | --all] | status
+# Manual "stay awake" override. autosleepd treats a live hold as "busy", so the machine will not
+# suspend or power off. Needed for detached tmux / console / mosh jobs, which are not detected.
 #
-# TTL: the flag now carries an EXPIRY epoch in the file. `on` defaults to a 12 h
-# horizon, after which autosleepd auto-releases it (so a forgotten `on` can't
-# strand the box awake indefinitely). `on <hours>` sets a custom horizon;
-# `on inf` (or `on 0`) writes a never-expiring flag (use deliberately).
-#   on        -> 12 h
-#   on 8      -> 8 h
-#   on inf    -> no expiry
+# Each hold has an OWNER and its own file, <STATE_DIR>/holds/<owner>, whose body is the epoch at
+# which it ends (0 == no end). The machine stays awake while any hold is live. `off` ends only the
+# caller's own hold, so one job or session cannot end another's by accident. This is not a
+# security boundary: anyone who can run this as root can pass --as or --all.
+#
+# The owner is, in this order:
+#   1. --as NAME
+#   2. AUTOSLEEP_HOLD_OWNER, from this process's environment or from the nearest parent process
+#      that has it (sudo clears the environment, so the parents are read from /proc)
+#   3. the name of the tmux session the command was run in (of its group, for grouped sessions)
+#   4. the user who ran it ($SUDO_USER, else the current user)
+#
+#   on        -> 12 h        on 8 -> 8 h        on inf (or on 0) -> no end
+# A hold that reaches its end is removed by autosleepd, so a forgotten one cannot keep the
+# machine awake for ever.
 CONF_DIR="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
 cfg() {  # cfg KEY DEFAULT -> the value of KEY in the config file (last one wins), else DEFAULT.
          # Same rules as autosleepd's load_config: one word, or text in double or single quotes.
@@ -21,15 +29,75 @@ cfg() {  # cfg KEY DEFAULT -> the value of KEY in the config file (last one wins
         -e 's/^[^=]*=[[:space:]]*([^#[:space:]][^[:space:]]*).*/\1/p')
   printf '%s' "${v:-$2}"
 }
-F=$(cfg KEEPAWAKE_FILE "$(cfg STATE_DIR /run/server-autosleep)/keepawake")
+STATE=$(cfg STATE_DIR /run/server-autosleep)
+HOLDS=$(cfg HOLDS_DIR "$STATE/holds")
+OLD=$(cfg KEEPAWAKE_FILE "$STATE/keepawake")     # the single flag older versions wrote; still honoured
 DEFAULT_HOURS=12
+PROC="${AUTOSLEEP_PROC:-/proc}"                   # tests point this at a fake tree
 
-if [ "$(id -u)" != 0 ]; then
-  echo "autosleep-hold: must run as root (try: sudo autosleep-hold $*)"; exit 1
-fi
+usage() {
+  echo "usage: autosleep-hold on [hours|inf] [--as NAME] | off [--as NAME | --all] | status"; exit 2
+}
 
-# human-readable remaining time for an expiry epoch ("11h59m", "44m", or "∞")
-fmt_left() {
+# ---- arguments ---------------------------------------------------------------------------------
+cmd="${1:-status}"; [ $# -gt 0 ] && shift
+hours=""; as=""; all=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --as)   [ $# -ge 2 ] || usage; as="$2"; shift 2 ;;
+    --as=*) as="${1#--as=}"; shift ;;
+    --all)  all=1; shift ;;
+    -*)     usage ;;
+    *)      [ -z "$hours" ] || usage; hours="$1"; shift ;;
+  esac
+done
+
+# ---- who is asking -----------------------------------------------------------------------------
+clean() {  # a safe file name: letters, digits, . _ @ -, at most 64, never starting with a dot
+  local s
+  s=$(printf '%s' "$1" | tr -c 'A-Za-z0-9._@-' '_' | cut -c1-64)
+  case "$s" in .*) s="_${s#.}" ;; esac
+  printf '%s' "$s"
+}
+env_of() {  # env_of PID VAR -> that process's value of VAR, if it can be read
+  [ -r "$PROC/$1/environ" ] || return 0
+  tr '\0' '\n' < "$PROC/$1/environ" 2>/dev/null | sed -n "s/^$2=//p" | head -n 1
+}
+from_parents() {  # from_parents VAR -> the value in the nearest parent process that has one
+  local pid=$PPID v n=0
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ "$n" -lt 12 ]; do
+    v=$(env_of "$pid" "$1")
+    [ -n "$v" ] && { printf '%s' "$v"; return; }
+    pid=$(sed -n 's/^PPid:[[:space:]]*//p' "$PROC/$pid/status" 2>/dev/null)
+    n=$((n + 1))
+  done
+}
+tmux_session() {  # the name of the tmux session the caller is in, or nothing
+  local t="${TMUX:-}" p="${TMUX_PANE:-}" sock
+  [ -n "$t" ] || { t=$(from_parents TMUX); p=$(from_parents TMUX_PANE); }
+  [ -n "$t" ] && [ -n "$p" ] && command -v tmux >/dev/null || return 0
+  sock="${t%%,*}"
+  # a pane can be in several grouped sessions (a second client's view of it): the group's name is
+  # the stable one
+  local fmt='#{?session_group,#{session_group},#{session_name}}'
+  if [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && command -v runuser >/dev/null; then
+    timeout 2 runuser -u "$SUDO_USER" -- tmux -S "$sock" display-message -p -t "$p" "$fmt" 2>/dev/null
+  else
+    timeout 2 tmux -S "$sock" display-message -p -t "$p" "$fmt" 2>/dev/null
+  fi
+}
+owner() {
+  local o="$as"
+  [ -n "$o" ] || o="${AUTOSLEEP_HOLD_OWNER:-}"
+  [ -n "$o" ] || o=$(from_parents AUTOSLEEP_HOLD_OWNER)
+  [ -n "$o" ] || o=$(tmux_session | head -n 1)
+  [ -n "$o" ] || o="${SUDO_USER:-$(id -un)}"
+  o=$(clean "$o")
+  printf '%s' "${o:-unknown}"
+}
+
+# ---- helpers -----------------------------------------------------------------------------------
+fmt_left() {  # time left for an expiry epoch: "11h59m", "44m", "∞" or "expired"
   local exp="$1" now left
   now=$(date +%s)
   if [ "$exp" = "0" ]; then echo "∞"; return; fi
@@ -39,41 +107,100 @@ fmt_left() {
   elif [ "$left" -ge 60   ]; then echo "$(( left/60 ))m"
   else echo "${left}s"; fi
 }
+expiry_of() {  # the epoch in a hold file; a file with no number counts as no end here
+  local e
+  e=$(head -c 32 "$1" 2>/dev/null | tr -d '[:space:]'); e="${e%%.*}"
+  case "$e" in ''|*[!0-9]*) e=0 ;; esac
+  printf '%s' "$e"
+}
+list_holds() {  # one "owner<TAB>expiry" line per hold that has not expired; the old flag is "(old flag)"
+  local f n e
+  if [ -d "$HOLDS" ]; then
+    for f in "$HOLDS"/*; do
+      [ -f "$f" ] || continue
+      n=${f##*/}; e=$(expiry_of "$f")
+      [ "$(fmt_left "$e")" = "expired" ] || printf '%s\t%s\n' "$n" "$e"
+    done
+  fi
+  if [ -e "$OLD" ]; then
+    e=$(expiry_of "$OLD")
+    [ "$(fmt_left "$e")" = "expired" ] || printf '%s\t%s\n' "(old flag)" "$e"
+  fi
+}
+show_holds() {  # show_holds ME -> the table, marking the caller's own
+  local n e
+  list_holds | while IFS=$'\t' read -r n e; do
+    printf '  %-24s %-8s%s\n' "$n" "$(fmt_left "$e")" "$([ "$n" = "$1" ] && echo '  <- yours')"
+  done
+}
+need_write() {
+  if ! { mkdir -p "$HOLDS" 2>/dev/null && [ -w "$HOLDS" ]; }; then
+    echo "autosleep-hold: must run as root (try: sudo autosleep-hold $cmd ...)"; exit 1
+  fi
+  chmod 755 "$HOLDS" 2>/dev/null
+}
+others_note() {  # after an off: say what still holds the machine awake
+  local rest
+  rest=$(list_holds | cut -f1 | paste -sd, - | sed 's/,/, /g')
+  if [ -n "$rest" ]; then
+    echo "keep-awake: still ON, held by: $rest"
+    echo "  (end one with 'off --as NAME', every one with 'off --all')"
+  else
+    echo "keep-awake: OFF — auto power management resumes"
+  fi
+}
 
-case "${1:-status}" in
+# ---- commands ----------------------------------------------------------------------------------
+case "$cmd" in
   on)
-    arg="${2:-$DEFAULT_HOURS}"
+    [ "$all" = 0 ] || usage
+    need_write
+    me=$(owner)
+    arg="${hours:-$DEFAULT_HOURS}"
     if [ "$arg" = "inf" ] || [ "$arg" = "0" ]; then
       exp=0
     else
-      # accept integer or decimal hours; fall back to default on garbage
-      case "$arg" in
-        ''|*[!0-9.]*) arg="$DEFAULT_HOURS";;
-      esac
+      case "$arg" in ''|*[!0-9.]*) arg="$DEFAULT_HOURS";; esac   # garbage -> the default
       exp=$(awk -v h="$arg" 'BEGIN{ printf "%d", systime() + h*3600 }')
     fi
-    mkdir -p "$(dirname "$F")" && printf '%s\n' "$exp" > "$F"
+    tmp="$HOLDS/.$me.$$"
+    printf '%s\n' "$exp" > "$tmp" && chmod 644 "$tmp" && mv -f "$tmp" "$HOLDS/$me" || { rm -f "$tmp"; exit 1; }
     if [ "$exp" = "0" ]; then
-      echo "keep-awake: ON (no expiry) — box will not auto-suspend until you run 'off'"
+      echo "keep-awake: ON for '$me' (no expiry) — held until 'off'"
     else
-      echo "keep-awake: ON — box held awake for $(fmt_left "$exp") (auto-releases at $(date -d "@$exp" '+%H:%M %d-%b'))"
+      echo "keep-awake: ON for '$me' — held awake for $(fmt_left "$exp") (auto-releases at $(date -d "@$exp" '+%H:%M %d-%b'))"
     fi
+    n=$(list_holds | wc -l)
+    [ "$n" -le 1 ] || echo "  ($n holds in force; 'status' lists them)"
     ;;
   off)
-    rm -f "$F" && echo "keep-awake: OFF — auto power management resumes"
-    ;;
-  *)
-    if [ -e "$F" ]; then
-      exp=$(cat "$F" 2>/dev/null); case "$exp" in ''|*[!0-9]*) exp=0;; esac
-      left=$(fmt_left "$exp")
-      if [ "$left" = "expired" ]; then
-        echo "keep-awake: ON but EXPIRED (autosleepd will clear it next cycle)"
-      else
-        echo "keep-awake: ON ($F) — $left remaining"
-      fi
+    [ -z "$hours" ] || usage
+    need_write
+    if [ "$all" = 1 ]; then
+      [ -z "$as" ] || usage
+      find "$HOLDS" -maxdepth 1 -type f -delete 2>/dev/null
+      rm -f "$OLD"
+      echo "keep-awake: every hold released"
     else
+      me=$(owner)
+      if [ -f "$HOLDS/$me" ]; then
+        rm -f "$HOLDS/$me" && echo "keep-awake: hold '$me' released"
+      else
+        echo "keep-awake: there is no hold named '$me'"
+      fi
+    fi
+    others_note
+    ;;
+  status)
+    me=$(owner)
+    n=$(list_holds | wc -l)
+    if [ "$n" -eq 0 ]; then
       echo "keep-awake: OFF"
+    else
+      echo "keep-awake: ON — $n hold(s), you are '$me'"
+      show_holds "$me"
     fi
     ;;
+  *) usage ;;
 esac
-echo "(note: the flag lives in /run tmpfs — it does NOT survive a reboot)"
+echo "(note: holds live in /run — they do NOT survive a reboot)"

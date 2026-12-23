@@ -109,7 +109,8 @@ CFG = {
     "PLUGIN_TIMEOUT": 3,        # s a check or hook may run before it is killed (a check's header can change its own)
     "STATE_DIR": "/run/server-autosleep",
     "ARMED_FILE": os.path.join(CONFIG_DIR, "armed"),
-    "KEEPAWAKE_FILE": "/run/server-autosleep/keepawake",
+    "HOLDS_DIR": "/run/server-autosleep/holds",   # one file per hold, named after its owner (autosleep-hold writes them)
+    "KEEPAWAKE_FILE": "/run/server-autosleep/keepawake",   # the single flag older versions wrote; still honoured
     "KEEPAWAKE_TTL": 43200,     # fallback TTL (s) for a keep-awake flag with no parseable expiry stamp (12 h)
     "STATUS_FILE": "/run/server-autosleep/status",   # compact decision snapshot for the tmux status bar (see write_status)
     "RTC_WAKEALARM": "/sys/class/rtc/rtc0/wakealarm",
@@ -138,8 +139,8 @@ def load_config():
                     new_named.add(k)
                 CFG[k] = type(CFG[k])(v) if isinstance(CFG[k], (int, float)) else v
                 seen.add(k)
-    if "STATE_DIR" in seen:             # the two files inside it follow, unless set on their own
-        for k, name in (("KEEPAWAKE_FILE", "keepawake"), ("STATUS_FILE", "status")):
+    if "STATE_DIR" in seen:             # the paths inside it follow, unless set on their own
+        for k, name in (("HOLDS_DIR", "holds"), ("KEEPAWAKE_FILE", "keepawake"), ("STATUS_FILE", "status")):
             if k not in seen:
                 CFG[k] = os.path.join(CFG["STATE_DIR"], name)
     if not CFG["HOST"]:
@@ -292,43 +293,80 @@ def ssh_active_count(grace, active_bytes=None):
 def loadavg1():
     return float(open("/proc/loadavg").read().split()[0])
 
-def keepawake_expiry():
-    """Return the keep-awake flag's expiry as (present:bool, expiry_epoch:float).
-    expiry_epoch == 0.0 means a deliberate never-expire flag. A flag whose body has
-    no parseable epoch (legacy/empty file) is granted mtime + KEEPAWAKE_TTL so it
-    still self-clears. (present=False, 0.0) when no flag exists."""
-    f = CFG["KEEPAWAKE_FILE"]
+def _hold_expiry(f):
+    """The expiry epoch in one hold file, or None when there is no such file. 0.0 means a
+    deliberate never-expire hold. A file whose body has no parseable epoch (legacy/empty file)
+    is granted mtime + KEEPAWAKE_TTL so it still self-clears."""
     try:
-        raw = open(f).read().strip()
+        raw = open(f).read(64).strip()
     except FileNotFoundError:
-        return False, 0.0
+        return None
     except Exception:
-        # flag exists but unreadable -> treat as present, fall back to mtime+TTL
-        raw = ""
+        raw = ""                               # exists but unreadable -> fall back to mtime+TTL
     if raw == "0":
-        return True, 0.0                       # explicit no-expiry sentinel
+        return 0.0                             # explicit no-expiry sentinel
     try:
-        return True, float(raw)
+        return float(raw)
     except ValueError:
         try:
-            return True, os.path.getmtime(f) + CFG["KEEPAWAKE_TTL"]
+            return os.path.getmtime(f) + CFG["KEEPAWAKE_TTL"]
         except Exception:
-            return True, time.time() + CFG["KEEPAWAKE_TTL"]
+            return time.time() + CFG["KEEPAWAKE_TTL"]
+
+def holds():
+    """Every hold on disk as (owner, path, expiry_epoch), expired ones included. Each owner has a
+    file in HOLDS_DIR, so one owner's `off` cannot end another's hold. The single KEEPAWAKE_FILE
+    that older versions wrote still counts; its owner is ''."""
+    out = []
+    try:
+        names = sorted(os.listdir(CFG["HOLDS_DIR"]))
+    except Exception:
+        names = []
+    for n in names:
+        f = os.path.join(CFG["HOLDS_DIR"], n)
+        if n.startswith(".") or not os.path.isfile(f):   # a dot file is a write in progress
+            continue
+        e = _hold_expiry(f)
+        if e is not None:
+            out.append((n, f, e))
+    e = _hold_expiry(CFG["KEEPAWAKE_FILE"])
+    if e is not None:
+        out.append(("", CFG["KEEPAWAKE_FILE"], e))
+    return out
+
+def keepawake_expiry():
+    """Return the holds' combined expiry as (present:bool, expiry_epoch:float): the latest one,
+    or 0.0 when any hold never expires. (present=False, 0.0) when there is no hold."""
+    es = [e for _, _, e in holds()]
+    if not es:
+        return False, 0.0
+    return True, (0.0 if 0.0 in es else max(es))
+
+def live_holds(now):
+    """The owners of the holds in force. Enforces the TTL: an expired hold is removed (logged
+    once) and left out, so a forgotten `on` cannot strand the box awake past its horizon."""
+    owners = []
+    for owner, f, e in holds():
+        if e != 0.0 and now >= e:
+            rm_f(f)
+            who = f" '{owner}'" if owner else ""
+            log(f"keep-awake hold{who} expired (TTL reached) -> auto-released")
+        else:
+            owners.append(owner)
+    return owners
 
 def keepawake_active(now):
-    """True if a keep-awake hold is in force. Enforces the TTL: an expired flag is
-    auto-removed (logged once) and reported inactive, so a forgotten `on` cannot
-    strand the box awake past its horizon."""
-    present, expiry = keepawake_expiry()
-    if not present:
-        return False
-    if expiry == 0.0:
-        return True                            # never-expire hold
-    if now >= expiry:
-        rm_f(CFG["KEEPAWAKE_FILE"])
-        log(f"keep-awake flag expired (TTL reached) -> auto-released; normal power management resumes")
-        return False
-    return True
+    """True if any keep-awake hold is in force."""
+    return bool(live_holds(now))
+
+def _hold_detail():
+    """The journal's word for the holds in force: keepawake=ON(owner,owner), or plain
+    keepawake=ON when only the old single flag is set. Never raises."""
+    try:
+        names = [o for o in live_holds(time.time()) if o]
+    except Exception:
+        names = []
+    return "keepawake=ON" + (f"({','.join(names)})" if names else "")
 
 # ---- plug-ins: checks.d and hooks.d (the contract is docs/CONTRACT.md) -----------
 # Everything a plug-in can rely on is written down in docs/CONTRACT.md and tested by
@@ -626,7 +664,7 @@ def is_busy(ignore_claude=False):
     told to run `autosleep-hold on`, which still counts (as do human SSH input and load)."""
     sig = {}
     if keepawake_active(time.time()):
-        return True, "keep-awake flag set", "keepawake=ON"
+        return True, "keep-awake flag set", _hold_detail()
     early, late = plugin_checks()
     budget = [CHECKS_BUDGET]                          # s of plug-in time for all checks in this pass
     why = run_checks(early, sig, ignore_claude, budget)
