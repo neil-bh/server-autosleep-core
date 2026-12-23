@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""scrub-check: fail if a file holds something that must not be published.
+
+  tools/scrub-check            tracked files, as they are on disk
+  tools/scrub-check --staged   what is staged for commit (also the mode when run as a pre-commit hook)
+  tools/scrub-check --all      tracked and untracked files (the list of what still needs scrubbing)
+
+Looks for private and carrier-grade-NAT IPv4 addresses, hardware (MAC) addresses, tailnet host names,
+home directories, email addresses, and any regular expression in the untracked `.scrub-deny` file
+(one per line, case-insensitive; that file is where machine and personal names go, so they are never
+written here). Exit 0 = clean, 1 = findings. Binary files cannot be read and are listed instead.
+"""
+import os
+import re
+import subprocess
+import sys
+
+GENERIC = [
+    ("private IPv4", re.compile(
+        r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))"
+        r"\.\d{1,3}\.\d{1,3}(?![\d.])")),
+    ("hardware address", re.compile(r"(?<![0-9a-f:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![0-9a-f:])", re.I)),
+    ("tailnet name", re.compile(r"[a-z0-9-]+\.ts\.net", re.I)),
+    ("home directory", re.compile(r"/home/[a-z_][a-z0-9_-]*", re.I)),
+    ("email address", re.compile(r"[a-z0-9._%+-]+@[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.I)),
+]
+# Placeholders that are fine to publish.
+ALLOWED = re.compile(
+    r"^(?:(?:00:11:22:33:44:55|aa:bb:cc:dd:ee:ff)|/home/(?:user|you|USER)"
+    r"|.*@(?:example\.(?:com|org|net)|users\.noreply\.github\.com|noreply\.[a-z.]+|[a-z0-9.-]*\.service))$", re.I)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, check=True).stdout
+
+
+def main():
+    mode = "staged" if os.path.basename(sys.argv[0]) == "pre-commit" else "tracked"
+    for a in sys.argv[1:]:
+        if a == "--staged":
+            mode = "staged"
+        elif a == "--all":
+            mode = "all"
+        else:
+            sys.exit(__doc__)
+    os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
+
+    deny = []
+    if os.path.exists(".scrub-deny"):
+        for line in open(".scrub-deny", encoding="utf-8"):
+            line = line.strip()
+            if line and not line.startswith("#"):
+                deny.append(re.compile(line, re.I))
+    else:
+        print("scrub-check: note: no .scrub-deny file here, so only the generic patterns are checked")
+
+    if mode == "staged":
+        names = git("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")
+    elif mode == "all":
+        names = git("ls-files", "-co", "--exclude-standard", "-z")
+    else:
+        names = git("ls-files", "-z")
+    files = [n for n in names.decode().split("\0") if n]
+
+    findings, binaries = 0, []
+    for name in files:
+        try:
+            data = git("show", ":" + name) if mode == "staged" else open(name, "rb").read()
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        hits = []
+        for label, rx in [("deny list", d) for d in deny]:
+            if rx.search(name):
+                hits.append((0, label, name))
+        if b"\0" in data:
+            binaries.append(name)
+        else:
+            for n, text in enumerate(data.decode("utf-8", "replace").splitlines(), 1):
+                for label, rx in GENERIC:
+                    for m in rx.finditer(text):
+                        if not ALLOWED.match(m.group(0)):
+                            hits.append((n, label, text.strip()[:110]))
+                for rx in deny:
+                    if rx.search(text):
+                        hits.append((n, "deny list", text.strip()[:110]))
+        seen = set()
+        for n, label, text in hits:
+            if (n, label) in seen:
+                continue
+            seen.add((n, label))
+            findings += 1
+            print(f"{name}:{n}: {label}: {text}")
+    for name in binaries:
+        print(f"scrub-check: binary, not scanned (look at it yourself): {name}")
+    if findings:
+        print(f"scrub-check: FAIL ({findings} finding(s) in {mode} files)")
+        sys.exit(1)
+    print(f"scrub-check: PASS ({len(files)} {mode} file(s))")
+
+
+if __name__ == "__main__":
+    main()

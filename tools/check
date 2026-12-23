@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+# check — the fast gate. Run on every change.
+# Syntax of every script and config file the project owns (tracked or new, never node_modules):
+# Python and bash by shebang/extension, JSON, YAML, JS, systemd units, then the signal tests and
+# tools/scrub-check (nothing private in a tracked file). It never runs the daemon and
+# never touches the live system. It cannot prove a change is right: a LOG-ONLY run does.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+start=$(date +%s); fail=0; n=0
+bad() { echo "FAIL $1: $2"; fail=1; }
+
+while IFS= read -r -d '' f; do
+  [ -f "$f" ] || continue
+  case "$f" in *.png|*.svg|*.md|*.pyc|*/package-lock.json) continue ;; esac
+  kind=""
+  case "$f" in
+    *.py) kind=py ;; *.sh) kind=sh ;; *.json) kind=json ;; *.yaml|*.yml) kind=yaml ;; *.js) kind=js ;;
+    *.service|*.timer|*.link) kind=unit ;;
+    *) case "$(head -c 64 "$f" | head -n 1)" in
+         '#!'*python*) kind=py ;; '#!'*bash*|'#!'*/sh*) kind=sh ;;
+       esac ;;
+  esac
+  [ -n "$kind" ] || continue
+  n=$((n + 1))
+  case "$kind" in
+    py)   python3 -c 'import sys; compile(open(sys.argv[1]).read(), sys.argv[1], "exec")' "$f" || bad python "$f" ;;
+    sh)   bash -n "$f" || bad shell "$f" ;;
+    json) python3 -m json.tool "$f" >/dev/null 2>&1 || bad json "$f" ;;
+    yaml) python3 - "$f" <<'PY' || bad yaml "$f"
+import sys
+try:
+    import yaml
+except ImportError:
+    sys.exit(0)
+class L(yaml.SafeLoader):
+    pass
+L.add_multi_constructor("!", lambda loader, suffix, node: None)  # Home Assistant tags (!secret, !include)
+list(yaml.load_all(open(sys.argv[1]), Loader=L))
+PY
+      ;;
+    js)   if command -v node >/dev/null; then node --check "$f" || bad js "$f"; fi ;;
+    unit) # every non-blank, non-comment line is a [Section] header or a Key=Value pair
+          awk 'NF && $0 !~ /^[[:space:]]*[#;]/ && $0 !~ /^\[[A-Za-z]+\]$/ && $0 !~ /^[A-Za-z][A-Za-z0-9]*=/ {print FILENAME": line "NR": "$0; e=1} END{exit e}' "$f" || bad unit "$f" ;;
+  esac
+done < <(git ls-files -co --exclude-standard -z)
+
+[ "$n" -gt 0 ] || { echo "FAIL: found no files to check"; fail=1; }
+tools/test-claude-signal || fail=1   # the Claude busy signal and pane dedupe, against fixtures (can say NO)
+[ "$fail" -eq 0 ] || { echo "check: FAIL"; exit 1; }
+
+tools/scrub-check || { echo "check: FAIL"; exit 1; }   # nothing private in a tracked file
+echo "check: PASS ($n file(s)) in $(( $(date +%s) - start ))s"

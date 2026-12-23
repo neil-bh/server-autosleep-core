@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""test-claude-signal — the "can it say NO" check for dell-powerd's Claude session signal and the
+pane dedupe. Loads the daemon source as a module (nothing in it runs at import), points it at
+fixture files in a temp directory and checks each rule both ways. Touches nothing live."""
+import atexit, importlib.machinery, importlib.util, json, os, shutil, sys, tempfile, time
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("dell_powerd", os.path.join(here, "..", "dell-powerd"))
+spec = importlib.util.spec_from_loader("dell_powerd", loader)
+d = importlib.util.module_from_spec(spec)
+loader.exec_module(d)
+
+fails = []
+def check(name, got, want):
+    if got != want:
+        fails.append(f"{name}: got {got!r}, want {want!r}")
+
+now = time.time()
+root = tempfile.mkdtemp(prefix="dp-test-")
+atexit.register(shutil.rmtree, root, ignore_errors=True)
+def home_with(events=None, sessions=None):
+    h = tempfile.mkdtemp(dir=root)
+    a = os.path.join(h, ".local/state/claude-activity"); os.makedirs(a)
+    s = os.path.join(h, ".claude/sessions"); os.makedirs(s)
+    for name, rows in (events or {}).items():
+        with open(os.path.join(a, name), "w") as f:
+            for r in rows:
+                f.write((r if isinstance(r, str) else json.dumps(r)) + "\n")
+    for name, body in (sessions or {}).items():
+        with open(os.path.join(s, name), "w") as f:
+            json.dump(body, f)
+    d.CFG["CLAUDE_USER_HOME"] = h
+    return h
+
+def n(event_idle=600, busy_max=21600):
+    return d.claude_session_count(event_idle, busy_max, now=now)[0]
+
+me, my_start = os.getpid(), d._proc_start(os.getpid())
+check("own process start time is readable", my_start is not None, True)
+ms = lambda age: int((now - age) * 1000)
+
+home_with();                                                       check("nothing on disk -> idle", n(), 0)
+home_with({"a.jsonl": [{"ts": now - 30, "ev": "Tool"}]});          check("fresh tool event -> in use", n(), 1)
+home_with({"a.jsonl": [{"ts": now - 30, "ev": "UserPromptSubmit"}]}); check("fresh prompt -> in use", n(), 1)
+home_with({"a.jsonl": [{"ts": now - 3600, "ev": "Tool"}]});        check("stale event -> idle", n(), 0)
+h = home_with({"a.jsonl": [{"ts": now - 3600, "ev": "Tool"}]})
+os.utime(os.path.join(h, ".local/state/claude-activity/a.jsonl"), None)
+check("stale event in a just-touched file -> idle (mtime is not the signal)", n(), 0)
+home_with({"a.jsonl": [{"ts": now - 3600, "ev": "Tool"}, {"ts": now - 5, "ev": "Notification"},
+                       {"ts": now - 4, "ev": "Compact"}, {"ts": now - 3, "ev": "SessionStart"}]})
+check("fresh bookkeeping events only -> idle", n(), 0)
+home_with({"a.jsonl": ["not json", {"ts": "x", "ev": "Tool"}, "{broken"]}); check("garbage rows -> idle", n(), 0)
+home_with({"control-audit.log": [{"ts": now - 5, "ev": "Tool"}]}); check("non-.jsonl file ignored", n(), 0)
+home_with({"a.jsonl": [{"ts": now + 9999, "ev": "Tool"}]});        check("timestamp in the future -> idle", n(), 0)
+home_with({"a.jsonl": [{"ts": now - 30, "ev": "Tool"}]});          check("signal off-window (event_idle shorter) -> idle", n(event_idle=10), 0)
+
+busy = lambda **kw: dict({"pid": me, "procStart": my_start, "status": "busy", "statusUpdatedAt": ms(900)}, **kw)
+home_with(sessions={"1.json": busy()});                            check("busy, live process -> in use", n(), 1)
+home_with(sessions={"1.json": busy(status="idle")});               check("idle status -> idle", n(), 0)
+home_with(sessions={"1.json": busy(pid=2 ** 22 + 12345)});         check("busy, dead pid -> idle", n(), 0)
+home_with(sessions={"1.json": busy(procStart="1")});               check("busy, pid reused -> idle", n(), 0)
+home_with(sessions={"1.json": busy(statusUpdatedAt=ms(30000))});   check("busy for longer than the cap -> idle", n(), 0)
+home_with(sessions={"1.json": busy(statusUpdatedAt=ms(30000))});   check("cap disabled (0) -> in use", n(busy_max=0), 1)
+home_with(sessions={"1.json": ["not", "a", "dict"]});              check("malformed session file -> idle", n(), 0)
+
+# /proc/<pid>/stat parsing, against a fixed line (command name with spaces and brackets): field 22 is 4242.
+stat_line = "77 (odd) name (x)) S 1 77 77 0 -1 4194560 100 0 0 0 5 6 0 0 20 0 1 0 4242 1000000 200 18446744073709551615 1 1 0"
+check("field 22 of a stat line", d._stat_start(stat_line), "4242")
+check("own start time agrees with a second reading of /proc",
+      my_start, open(f"/proc/{me}/stat").read().rsplit(")", 1)[1].split()[19])
+
+# waiting for a person: busy status, but the session's newest activity row is a Notification
+sid = "abcd1234"
+home_with({"a.jsonl": [{"ts": now - 4000, "ev": "Tool", "sid": sid}, {"ts": now - 3900, "ev": "Notification", "sid": sid}]},
+          {"1.json": busy(sessionId=sid + "-rest-of-id")})
+check("busy but stopped at a prompt -> idle", n(), 0)
+home_with({"a.jsonl": [{"ts": now - 3900, "ev": "Notification", "sid": sid}, {"ts": now - 3800, "ev": "Tool", "sid": sid}]},
+          {"1.json": busy(sessionId=sid + "-rest-of-id")})
+check("busy, prompt answered and working again -> in use", n(), 1)
+home_with({"a.jsonl": [{"ts": now - 3900, "ev": "Notification", "sid": "otherone"}]},
+          {"1.json": busy(sessionId=sid + "-rest-of-id")})
+check("another session waiting does not silence this one", n(), 1)
+
+# is_busy(): the new signal is wired in, and is suppressed inside an S5 save-window
+d.keepawake_active = lambda now: False
+d.media_streaming = lambda: (False, "off")
+d.ssh_active_count = lambda grace: (0, "0")
+d.loadavg1 = lambda: 0.0
+d.claude_active_count = lambda idle: (0, "0/0")
+home_with({"a.jsonl": [{"ts": time.time() - 5, "ev": "Tool"}]})
+check("is_busy: fresh event -> busy", d.is_busy()[0], True)
+check("is_busy: same, inside an S5 save-window -> not busy", d.is_busy(ignore_claude=True)[0], False)
+check("is_busy: suppression is logged", "sess=suppressed(S5-window)" in d.is_busy(ignore_claude=True)[2], True)
+d.CFG["CLAUDE_EVENT_IDLE"] = 0
+check("is_busy: signal disabled -> not busy", d.is_busy()[0], False)
+d.CFG["CLAUDE_EVENT_IDLE"] = 600
+home_with()
+check("is_busy: nothing on disk -> idle", d.is_busy()[0], False)
+
+listing = "%1\tclaude\n%2\tbash\n%1\tclaude\n%3\tclaude\n%3\tclaude\n%4\tnode\n"
+check("pane listed twice (grouped webview session) -> one token each",
+      d._claude_pane_tokens("/s", listing), ["/s\t%1", "/s\t%3"])
+check("no claude panes -> none", d._claude_pane_tokens("/s", "%2\tbash\n"), [])
+
+if fails:
+    print("test-claude-signal: FAIL"); [print("  " + f) for f in fails]; sys.exit(1)
+print("test-claude-signal: PASS")

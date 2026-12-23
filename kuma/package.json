@@ -1,0 +1,10 @@
+{
+  "name": "dell-power-kuma-suppress",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Pause/resume Dell-hosted Uptime Kuma monitors around the Dell's power-save sleep/poweroff cycle (dell-power).",
+  "bin": { "dell-kuma-suppress": "kuma-suppress.js" },
+  "dependencies": {
+    "socket.io-client": "^4.7.5"
+  }
+}
