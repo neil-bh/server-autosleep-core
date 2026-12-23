@@ -163,7 +163,7 @@ change takes effect within a minute.
 | `ESCALATE_AFTER` | `7200` | Seconds asleep before the clock alarm wakes it to look again. |
 | `ESCALATE_GRACE` | `0` | Extra seconds to wait after the alarm wake before the save window opens. |
 | `ESCALATE_WARN_LEAD` | `120` | The save window (seconds) before a power-off that follows a sleep. |
-| `CLAUDE_WARN_LEAD` | `600` | The save window before a power-off from a machine that never suspended. `0`: no window. |
+| `POWEROFF_WARN_LEAD` | `600` | The save window before a power-off from a machine that never suspended. `0`: no window. |
 | `RESUME_GRACE` | `900` | Seconds after a wake or boot in which nothing happens. |
 | `LOAD_THRESH` | `6.0` | 1-minute load average above which the machine is in use. |
 | `SSH_IDLE_GRACE` | `3600` | Seconds without real input after which an SSH connection stops counting. `0`: any open connection counts. |

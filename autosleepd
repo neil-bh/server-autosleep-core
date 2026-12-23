@@ -53,7 +53,7 @@ SAFETY MODEL
   counted — for long unattended work that must keep the box up, use `autosleep-hold on`.
 
   Before any S5 cold poweroff (only S5 loses state; S3 resume is lossless) the poweroff is held
-  for a save window (CLAUDE_WARN_LEAD / ESCALATE_WARN_LEAD; see s5_ready) and the hooks are told.
+  for a save window (POWEROFF_WARN_LEAD / ESCALATE_WARN_LEAD; see s5_ready) and the hooks are told.
   The bundled Claude add-on uses it to warn running Claude Code sessions to save their state.
 
   Right before EVERY actioned suspend/poweroff, a descriptive reason is `wall`-broadcast to all
@@ -76,7 +76,7 @@ CFG = {
     "ESCALATE_GRACE": 180,      # safety grace on the RTC re-check wake before S5 (lets a racing user abort)
     "ESCALATE_WARN_LEAD": 120,  # save window on the ESCALATION path (2h-idle S3 -> S5). Short by
                                 # design: the sessions have been idle through the whole S3 dwell, so they
-                                # save fast. The awake-fallback poweroff keeps the longer CLAUDE_WARN_LEAD.
+                                # save fast. The awake-fallback poweroff keeps the longer POWEROFF_WARN_LEAD.
                                 # A session needing more time runs `autosleep-hold on` (the warning says so).
     "RESUME_GRACE": 900,        # 15 min grace after wake/boot
     "LOAD_THRESH": 6.0,         # 1-min loadavg above this == busy (about 6 busy cores)
@@ -91,10 +91,10 @@ CFG = {
                                 # the human idle 8h32m. 200 leaves ~4x headroom over that and still trips
                                 # on a couple of typed words. 0 == disabled (pre-2026-07-30 behaviour:
                                 # any inbound byte, keepalive included, counts as activity).
-    "CLAUDE_WARN_LEAD": 600,    # the save window before an S5 cold poweroff from the awake state: the
+    "POWEROFF_WARN_LEAD": 600,  # the save window before an S5 cold poweroff from the awake state: the
                                 # poweroff is held at least this long after hooks are first told
-                                # ('s5-window-open'), quantised up to whole timer cycles. The Claude add-on
-                                # warns Claude Code sessions in it (hence the key's name). 0 == no window.
+                                # ('s5-window-open'), quantised up to whole timer cycles. 0 == no window.
+                                # Its old name, CLAUDE_WARN_LEAD, is still read (see CFG_OLD_NAMES).
     "BROADCAST": 1,             # 1 == wall a descriptive reason ("...going to sleep/powering off after N idle")
                                 # to every logged-in terminal right before suspend/poweroff, and log the same
                                 # text to the journal (greppable history). 0 == disabled. systemd's own generic
@@ -115,19 +115,27 @@ CFG = {
     "RTC_WAKEALARM": "/sys/class/rtc/rtc0/wakealarm",
 }
 
+CFG_OLD_NAMES = {"CLAUDE_WARN_LEAD": "POWEROFF_WARN_LEAD"}   # old key -> its name now. The new name wins if both are set.
+
 def load_config():
     """Read KEY=VALUE lines from <CONFIG_DIR>/config over the defaults above. A value is one word, or
     text in double or single quotes (for a value with spaces). A line with nothing before its comment
     sets nothing. A missing file leaves the defaults. The shell scripts read the same file by the same
     rules (their cfg function): change both together."""
     path = os.path.join(CONFIG_DIR, "config")
-    seen = set()
+    seen, new_named = set(), set()
     if os.path.exists(path):
         for line in open(path):
             m = re.match(r"""\s*([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]\S*))""", line)
-            if m and m.group(1) in CFG:
+            if m and (m.group(1) in CFG or m.group(1) in CFG_OLD_NAMES):
                 k = m.group(1)
                 v = next(g for g in m.groups()[1:] if g is not None)
+                if k in CFG_OLD_NAMES:
+                    k = CFG_OLD_NAMES[k]
+                    if k in new_named:
+                        continue
+                else:
+                    new_named.add(k)
                 CFG[k] = type(CFG[k])(v) if isinstance(CFG[k], (int, float)) else v
                 seen.add(k)
     if "STATE_DIR" in seen:             # the two files inside it follow, unless set on their own
@@ -948,7 +956,7 @@ def main():
         write_ts(last_active_f, now)
         return
 
-    if action == "POWEROFF" and not s5_ready(now, CFG["CLAUDE_WARN_LEAD"]):
+    if action == "POWEROFF" and not s5_ready(now, CFG["POWEROFF_WARN_LEAD"]):
         return                                    # Claude warned to save; defer awake-fallback S5 one cycle
 
     if action == "SUSPEND" and escalate:

@@ -128,7 +128,7 @@ and `AUTOSLEEP_CAN_DELAY` (`1`, or `0` once asking for time is no use) for `s5-w
 `s5-final` also gets `AUTOSLEEP_WINDOW_AGE` when a save window was held for this power-off.
 
 **The save window.** Before any power-off the daemon waits one save window (`ESCALATE_WARN_LEAD`
-seconds after a sleep, `CLAUDE_WARN_LEAD` when the machine never suspended), with or without
+seconds after a sleep, `POWEROFF_WARN_LEAD` when the machine never suspended), with or without
 hooks, and shows the pending power-off to the hooks every cycle. With the window set to `0` there
 is no wait and no `s5-window-open` event. A hook that needs to remember something about a window
 (who it has warned, say) may keep it in a file named `s5_<something>` in `AUTOSLEEP_STATE_DIR`:
