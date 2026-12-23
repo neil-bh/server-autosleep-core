@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 800" font-family="DejaVu Sans, Verdana, sans-serif" role="img" aria-labelledby="t d">
+  <title id="t">Server Auto Sleep: the three power states</title>
+  <desc id="d">Awake, suspended (S3) and powered off (S5). An idle machine suspends after 30 minutes and sets a clock alarm; two hours later the alarm wakes it to look again, and if it is still idle it powers off after a short save window. A Wake-on-LAN magic packet wakes it from either state.</desc>
+  <defs>
+    <marker id="aDark" markerWidth="11" markerHeight="11" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 Z" fill="#3a3f4b"/>
+    </marker>
+    <marker id="aBlue" markerWidth="11" markerHeight="11" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 Z" fill="#3f78c2"/>
+    </marker>
+    <marker id="aSlate" markerWidth="11" markerHeight="11" refX="8" refY="4" orient="auto">
+      <path d="M0,0 L9,4 L0,8 Z" fill="#7a8492"/>
+    </marker>
+  </defs>
+
+  <!-- background -->
+  <rect x="0" y="0" width="1180" height="800" fill="#ffffff"/>
+  <rect x="6" y="6" width="1168" height="788" rx="14" fill="#fbfcfe" stroke="#e3e7ee"/>
+
+  <!-- title -->
+  <text x="40" y="46" font-size="25" font-weight="bold" fill="#1f2430">Server Auto Sleep: the three power states</text>
+  <text x="40" y="72" font-size="14.5" fill="#5b6472">Suspend when idle, power off if it stays idle, wake on a Wake-on-LAN “magic packet”. Times shown are the defaults.</text>
+
+  <!-- ============ STATE CARDS ============ -->
+  <!-- AWAKE -->
+  <rect x="204" y="104" width="356" height="104" rx="12" fill="#c9d2de" opacity="0.45"/>
+  <rect x="200" y="100" width="356" height="104" rx="12" fill="#fdecd2" stroke="#e0a23f" stroke-width="2"/>
+  <text x="222" y="134" font-size="18" font-weight="bold" fill="#8a5a12">AWAKE</text>
+  <text x="222" y="162" font-size="13.5" fill="#6b5430">in use, or not idle for long enough yet</text>
+  <text x="538" y="193" font-size="20" font-weight="bold" fill="#c47d1e" text-anchor="end">full power</text>
+
+  <!-- S3 -->
+  <rect x="204" y="304" width="356" height="104" rx="12" fill="#c9d2de" opacity="0.45"/>
+  <rect x="200" y="300" width="356" height="104" rx="12" fill="#dde9f8" stroke="#3f78c2" stroke-width="2"/>
+  <text x="222" y="334" font-size="18" font-weight="bold" fill="#23568f">SUSPENDED  ·  S3</text>
+  <text x="222" y="362" font-size="13.5" fill="#3a566f">memory stays powered · nothing is lost</text>
+  <text x="538" y="393" font-size="20" font-weight="bold" fill="#2f6bb3" text-anchor="end">a few watts</text>
+
+  <!-- S5 -->
+  <rect x="204" y="504" width="356" height="104" rx="12" fill="#c9d2de" opacity="0.45"/>
+  <rect x="200" y="500" width="356" height="104" rx="12" fill="#e6e9ee" stroke="#7a8492" stroke-width="2"/>
+  <text x="222" y="534" font-size="18" font-weight="bold" fill="#444b57">POWERED OFF  ·  S5</text>
+  <text x="222" y="560" font-size="13.5" fill="#525a67">fully off · running programs are gone</text>
+  <text x="538" y="593" font-size="20" font-weight="bold" fill="#5c6571" text-anchor="end">about 0 W</text>
+
+  <!-- ============ DOWN TRANSITIONS ============ -->
+  <!-- Stage 1 -->
+  <text x="394" y="231" font-size="12.5" font-weight="bold" fill="#c47d1e">STAGE 1: suspend</text>
+  <line x1="380" y1="208" x2="380" y2="298" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <rect x="200" y="244" width="360" height="46" rx="8" fill="#ffffff" stroke="#d2d8e2"/>
+  <text x="380" y="262" font-size="12.5" fill="#2c3140" text-anchor="middle">idle for 30 min and nothing in use (see panel)</text>
+  <text x="380" y="280" font-size="12.5" fill="#2c3140" text-anchor="middle">suspend; with power-off on, set a clock alarm 2 h ahead</text>
+
+  <!-- Stage 2 -->
+  <text x="394" y="431" font-size="12.5" font-weight="bold" fill="#3f78c2">STAGE 2: power off (opt-in)</text>
+  <line x1="380" y1="408" x2="380" y2="498" stroke="#3a3f4b" stroke-width="2" marker-end="url(#aDark)"/>
+  <rect x="200" y="444" width="360" height="46" rx="8" fill="#ffffff" stroke="#d2d8e2"/>
+  <text x="380" y="462" font-size="12" fill="#2c3140" text-anchor="middle">the alarm wakes the machine to look again</text>
+  <text x="380" y="480" font-size="12" fill="#2c3140" text-anchor="middle">still idle: 2-min save window, then off · in use: stays up</text>
+
+  <!-- ============ WAKE TRANSITIONS ============ -->
+  <!-- S3 -> AWAKE -->
+  <polyline points="200,352 150,352 150,152 198,152" fill="none" stroke="#3f78c2" stroke-width="2" marker-end="url(#aBlue)"/>
+  <rect x="100" y="236" width="94" height="34" rx="7" fill="#eef4fc" stroke="#3f78c2"/>
+  <text x="147" y="251" font-size="11.5" fill="#23568f" text-anchor="middle">magic packet</text>
+  <text x="147" y="264" font-size="11" fill="#3a566f" text-anchor="middle">up in seconds</text>
+
+  <!-- S5 -> AWAKE -->
+  <polyline points="200,552 64,552 64,138 198,138" fill="none" stroke="#7a8492" stroke-width="2" marker-end="url(#aSlate)"/>
+  <rect x="24" y="430" width="142" height="34" rx="7" fill="#eef0f3" stroke="#7a8492"/>
+  <text x="95" y="445" font-size="11.5" fill="#444b57" text-anchor="middle">magic packet</text>
+  <text x="95" y="458" font-size="11" fill="#525a67" text-anchor="middle">cold boot, a minute or so</text>
+
+  <!-- ============ PANEL: IN USE ============ -->
+  <rect x="616" y="100" width="528" height="226" rx="12" fill="#ffffff" stroke="#e0a23f" stroke-width="1.5"/>
+  <rect x="616" y="100" width="9" height="226" rx="4" fill="#e0a23f"/>
+  <text x="640" y="128" font-size="16" font-weight="bold" fill="#8a5a12">Counts as in use: any one keeps it awake</text>
+  <text x="640" y="152" font-size="13.5" fill="#3a3f4b">•  a manual hold:  <tspan font-family="DejaVu Sans Mono, monospace" fill="#1f2430">autosleep-hold on</tspan></text>
+  <text x="640" y="174" font-size="13.5" fill="#3a3f4b">•  an inbound SSH connection that is receiving input</text>
+  <text x="640" y="196" font-size="13.5" fill="#3a3f4b">•  1-minute load average above 6.0  (a real heavy job)</text>
+  <text x="640" y="218" font-size="13.5" fill="#3a3f4b">•  your own check: any program in  <tspan font-family="DejaVu Sans Mono, monospace" fill="#1f2430">checks.d/</tspan></text>
+  <text x="640" y="240" font-size="13.5" fill="#3a3f4b">•  add-on: Jellyfin has something playing or paused</text>
+  <text x="640" y="262" font-size="13.5" fill="#3a3f4b">•  add-on: a Claude Code session is working</text>
+  <line x1="640" y1="280" x2="1120" y2="280" stroke="#eee3cf"/>
+  <text x="640" y="302" font-size="12.5" fill="#7a6033">A built-in signal that cannot be read counts as in use: never sleeps on doubt.</text>
+
+  <!-- ============ PANEL: SAFETY ============ -->
+  <rect x="616" y="346" width="528" height="258" rx="12" fill="#ffffff" stroke="#3fa08c" stroke-width="1.5"/>
+  <rect x="616" y="346" width="9" height="258" rx="4" fill="#3fa08c"/>
+  <text x="640" y="374" font-size="16" font-weight="bold" fill="#256b5b">Safety nets</text>
+  <text x="640" y="402" font-size="13.5" fill="#3a3f4b">•  log-only until you arm it: it writes what it would do, and does nothing</text>
+  <text x="640" y="426" font-size="13.5" fill="#3a3f4b">•  use is checked again in the instant before it acts</text>
+  <text x="640" y="450" font-size="13.5" fill="#3a3f4b">•  15 min of grace after any wake or boot: no instant nod-off</text>
+  <text x="640" y="474" font-size="13.5" fill="#3a3f4b">•  a save window before every power-off; hooks and add-ons are told</text>
+  <text x="640" y="498" font-size="13.5" fill="#3a3f4b">•  with power-off on, the clock alarm is a dead-man’s wake: a network</text>
+  <text x="662" y="516" font-size="13.5" fill="#3a3f4b">card that lost its wake setting strands the machine for 2 h at most</text>
+  <line x1="640" y1="534" x2="1120" y2="534" stroke="#d9ece7"/>
+  <text x="640" y="556" font-size="12.5" fill="#3a6b60">Installed config, suspend only:  <tspan font-family="DejaVu Sans Mono, monospace">SUSPEND_IDLE=1800  POWEROFF_IDLE=0</tspan></text>
+  <text x="640" y="574" font-size="12.5" fill="#3a6b60">Stage 2 timing:  <tspan font-family="DejaVu Sans Mono, monospace">ESCALATE_AFTER=7200  ESCALATE_WARN_LEAD=120</tspan></text>
+  <text x="640" y="594" font-size="12.5" fill="#3a6b60">Turn power-off on, after a proven wake from S5:  <tspan font-family="DejaVu Sans Mono, monospace" fill="#1f2430">POWEROFF_IDLE=10800</tspan></text>
+
+  <!-- ============ WAKE STRIP ============ -->
+  <rect x="40" y="646" width="1104" height="118" rx="12" fill="#f3f6fb" stroke="#c7d2e2"/>
+  <text x="64" y="676" font-size="15" font-weight="bold" fill="#23568f">Waking it: the Wake-on-LAN “magic packet”</text>
+  <text x="64" y="703" font-size="13.5" fill="#36404e">Send it to the server’s wired network card from any machine on the same network: <tspan font-family="DejaVu Sans Mono, monospace">wakeonlan &lt;MAC address&gt;</tspan>, a phone app, or a Home Assistant button.</text>
+  <text x="64" y="727" font-size="13.5" fill="#36404e">From <tspan font-weight="bold" fill="#23568f">S3</tspan> it is back in <tspan font-weight="bold">seconds</tspan> with everything still running.  From <tspan font-weight="bold" fill="#444b57">S5</tspan> it does a full <tspan font-weight="bold">cold boot</tspan> and running programs start again from nothing.</text>
+  <text x="64" y="751" font-size="12.5" fill="#7a5a12">Whether a magic packet wakes a machine from S5 depends on its BIOS and network card. Prove an S3 wake before you arm, and an S5 wake before you turn power-off on.</text>
+</svg>
