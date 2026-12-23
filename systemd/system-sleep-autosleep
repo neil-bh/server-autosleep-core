@@ -1,0 +1,73 @@
+#!/bin/bash
+# systemd-sleep hook -> /usr/lib/systemd/system-sleep/server-autosleep
+# Called as: server-autosleep {pre|post} {suspend|hibernate|...}
+#
+# On resume ("post"):
+#   (1) re-arm Wake-on-LAN (some drivers, e1000e for one, drop it across S3).
+#   (2) Classify the wake using the 'escalate_target' stamp autosleepd wrote before
+#       suspending (only present when escalation is enabled):
+#         * RTC re-check wake (now >= target): the box slept the full dwell and the
+#           RTC alarm fired -> hand off to autosleepd via 'escalate_pending'. Do NOT
+#           reset last_active (preserve the accumulated idle); the daemon honours a
+#           short grace then powers off to S5 if still idle.
+#         * Early USER wake (now < target, e.g. a WoL magic packet): cancel the
+#           pending RTC alarm, stamp post-wake grace and reset last_active=now so a
+#           woken-but-idle box re-enters cheap fast-S3 instead of escalating.
+#   A suspend with no 'escalate_target' (escalation disabled, or a manual suspend)
+#   always takes the user-wake path.
+CONF_DIR="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
+cfg() {  # cfg KEY DEFAULT -> the value of KEY in the config file (last one wins), else DEFAULT.
+         # Same rules as autosleepd's load_config: one word, or text in double or single quotes.
+  local line v
+  line=$(grep -E "^[[:space:]]*$1[[:space:]]*=" "$CONF_DIR/config" 2>/dev/null | tail -n 1)
+  v=$(printf '%s\n' "$line" | sed -nE \
+        -e 's/^[^=]*=[[:space:]]*"([^"]*)".*/\1/p' -e t \
+        -e "s/^[^=]*=[[:space:]]*'([^']*)'.*/\\1/p" -e t \
+        -e 's/^[^=]*=[[:space:]]*([^#[:space:]][^[:space:]]*).*/\1/p')
+  printf '%s' "${v:-$2}"
+}
+S=$(cfg STATE_DIR /run/server-autosleep)
+NIC=$(cfg NIC "")
+RTC=$(cfg RTC_WAKEALARM /sys/class/rtc/rtc0/wakealarm)
+case "$1" in
+  post)
+    if [ -n "$NIC" ]; then
+      /usr/sbin/ethtool -s "$NIC" wol g 2>/dev/null || true
+    else
+      logger -t autosleep-sleephook "no NIC in $CONF_DIR/config: Wake-on-LAN NOT re-armed on resume"
+    fi
+    mkdir -p "$S"
+    now=$(date +%s)
+    target=""
+    [ -f "$S/escalate_target" ] && target=$(cat "$S/escalate_target" 2>/dev/null)
+    rm -f "$S/escalate_target"
+    rm -f "$S/s5_warned_at"   # a resume ends any in-flight S5 save-window; the next S5 re-warns
+
+    # Durable resume-side audit trail (was previously silent -- the self-check report
+    # script needs this to confirm the box actually reached S3, not just decided to;
+    # /run state is wiped by any S5 poweroff, so the journal is the only thing that
+    # survives that specific event).
+    logger -t autosleep-sleephook "resumed from $2 at $(date -Iseconds)"
+
+    if [ -n "$target" ] && [ "$now" -ge "$(( ${target%.*} - 60 ))" ] 2>/dev/null; then
+      # RTC re-check alarm elapsed -> escalation wake. Preserve idle; signal the daemon.
+      logger -t autosleep-sleephook "RTC escalation wake (target=$target, now=$now) -> handing off to autosleepd, idle preserved"
+      printf '%s' "$now" > "$S/.escalate_pending.tmp" && mv -f "$S/.escalate_pending.tmp" "$S/escalate_pending"
+    else
+      # Early user wake (or non-escalating suspend): cancel any pending RTC alarm + full grace.
+      logger -t autosleep-sleephook "user/early wake -> cancelling any pending RTC alarm, full grace, idle counters reset"
+      echo 0 > "$RTC" 2>/dev/null || true
+      rm -f "$S/escalate_pending"
+      for f in resumed_at last_active; do
+        t="$S/.$f.tmp"
+        printf '%s' "$now" > "$t" && mv -f "$t" "$S/$f"
+      done
+    fi
+
+    # Nudge autosleepd to evaluate immediately on wake — re-post 'online' to HA and
+    # RESUME the paused Uptime Kuma monitors now, instead of waiting up to a full
+    # timer period. --no-block so this resume hook never waits on the daemon.
+    systemctl --no-block start server-autosleep.service 2>/dev/null || true
+    ;;
+esac
+exit 0

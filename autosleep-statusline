@@ -1,6 +1,6 @@
 #!/bin/bash
-# dell-power-statusline — compact power-state segment for the tmux status bar.
-# Reads the snapshot dell-powerd writes each cycle (/run/dell-power/status) plus the
+# autosleep-statusline — compact power-state segment for the tmux status bar.
+# Reads the snapshot autosleepd writes each cycle (/run/server-autosleep/status) plus the
 # live keep-awake flag, and renders ONE of four states:
 #
 #   ⏻ Awake Hold for 3h51m     a keep-awake hold is in force (time left)
@@ -8,10 +8,10 @@
 #   ⏻ Idle 5m → S3 in 25m      idle, counting down to sleep
 #   ⏻ Busy                     something is keeping it awake
 #
-# Deliberately minimal: no nudges, no busy sub-types. `journalctl -t dell-powerd`
+# Deliberately minimal: no nudges, no busy sub-types. `journalctl -t autosleepd`
 # has the detail when you want the why.
 #
-# Usage (from tmux status-right):  #(/usr/local/bin/dell-power-statusline)
+# Usage (from tmux status-right):  #(/usr/local/bin/autosleep-statusline)
 #   Any argument is accepted and ignored (older configs passed #{client_activity}).
 #
 # COST: tmux re-runs status #() jobs on every per-second redraw (NOT gated by
@@ -21,10 +21,18 @@
 # Output uses tmux #[...] style directives and ends with #[default].
 set -u
 
-STATUS=/run/dell-power/status
-KEEPAWAKE=/run/dell-power/keepawake
-LAST_ACTIVE=/run/dell-power/last_active
-CACHE="/tmp/.dell-power-statusline.${UID:-0}.cache"   # user-writable (/run/dell-power is root-owned)
+CONF_DIR="${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}"
+cfg() {  # cfg KEY DEFAULT -> the value of KEY in the config file (last one wins), else DEFAULT.
+         # Same rules as autosleepd's load_config: one word, or text in double or single quotes.
+  local line v
+  line=$(grep -E "^[[:space:]]*$1[[:space:]]*=" "$CONF_DIR/config" 2>/dev/null | tail -n 1)
+  v=$(printf '%s\n' "$line" | sed -nE \
+        -e 's/^[^=]*=[[:space:]]*"([^"]*)".*/\1/p' -e t \
+        -e "s/^[^=]*=[[:space:]]*'([^']*)'.*/\\1/p" -e t \
+        -e 's/^[^=]*=[[:space:]]*([^#[:space:]][^[:space:]]*).*/\1/p')
+  printf '%s' "${v:-$2}"
+}
+CACHE="/tmp/.autosleep-statusline.${UID:-0}.cache"   # user-writable (the state dir is root-owned)
 CACHE_TTL=10
 ICON='⏻'                                             # power symbol (U+23FB)
 
@@ -38,6 +46,13 @@ if [ -r "$CACHE" ]; then
     cat "$CACHE"; exit 0
   fi
 fi
+
+# cache miss (at most once per CACHE_TTL): the files the daemon and the hold command write, from the
+# same config they read. AUTOSLEEP_STATE_DIR overrides it.
+S="${AUTOSLEEP_STATE_DIR:-$(cfg STATE_DIR /run/server-autosleep)}"
+STATUS=$(cfg STATUS_FILE "$S/status")
+KEEPAWAKE=$(cfg KEEPAWAKE_FILE "$S/keepawake")
+LAST_ACTIVE=$S/last_active
 
 # integer-safe helpers ------------------------------------------------------
 is_int() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }

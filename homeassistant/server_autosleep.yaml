@@ -1,0 +1,155 @@
+# server_autosleep.yaml — Home Assistant package for a server that runs server-autosleep.
+#
+# Gives you: a tap-to-wake control, an online/offline indicator, and — the bit a ping
+# probe CANNOT do — whether the server is in S3 (instant wake) or S5 (cold boot), plus WHEN
+# it went offline. The S3-vs-S5 fact is pushed to HA by autosleepd (webhook
+# 'server-state-report') in the instant before the box sleeps/powers off.
+#
+# BEFORE INSTALLING: set the three values marked CHANGE below (MAC, broadcast address, host).
+# INSTALL: copy to <config>/packages/server_autosleep.yaml; ensure configuration.yaml has
+#   homeassistant:
+#     packages: !include_dir_named packages
+# then Developer Tools -> YAML -> Check Configuration -> Restart. Entities:
+#   switch.server_wol, sensor.server_status, sensor.server_reported_state.
+# On the server: HA_STATE_WEBHOOK=http://<home-assistant>:8123/api/webhook/server-state-report
+
+# --- Wake control + reachability (tap to wake; state follows ping) ------------
+switch:
+  - platform: wake_on_lan
+    name: "Server WoL"              # -> switch.server_wol
+    mac: "aa:bb:cc:dd:ee:ff"            # CHANGE: the server's wake-on-LAN interface
+    broadcast_address: "192.0.2.255"  # CHANGE: your LAN's broadcast address
+    host: "192.0.2.10"              # CHANGE: the server's address. turn_on = magic packet; state = on when this host pings up
+    # (no turn_off command -> toggling the switch off does NOT power the server down;
+    #  server-autosleep owns the sleep decision. Tapping it ON when off sends the packet.)
+    # sensor.server_status (below) keys "Awake" off this switch's ping, which is correct for
+    # standard suspend-to-RAM (S3 = OS suspended = no ICMP replies; only the magic-packet
+    # matcher stays alive). VERIFY once: `ping` the server from HA while the server is in S3.
+    # If it DOES answer ICMP in S3 (some NICs reply in low-power WoL mode), the card would
+    # wrongly read "Awake" during S3 — fix by inverting precedence so a pushed
+    # 'asleep-s3'/'off-s5' in sensor.server_reported_state wins over the ping.
+
+template:
+  # (1) S3-vs-S5 + transition time, pushed by server-autosleep right before the server sleeps.
+  #     Trigger-based template sensors retain their last value across HA restarts.
+  - trigger:
+      - platform: webhook
+        webhook_id: server-state-report
+        local_only: true
+        allowed_methods: [POST]
+    sensor:
+      - name: "Server reported state"
+        unique_id: server_reported_state
+        state: "{{ trigger.json.state | default('unknown') }}"
+        icon: >-
+          {% set s = trigger.json.state | default('') %}
+          {% if s == 'asleep-s3' %}mdi:power-sleep
+          {% elif s == 'off-s5' %}mdi:power-off
+          {% else %}mdi:check-circle{% endif %}
+        attributes:
+          detail: "{{ trigger.json.detail | default('') }}"
+          # 'since' = when the CURRENT unavailable episode began. An S3 -> S5 escalation is the
+          # SAME episode (the box has been unavailable since it first slept), so carry the prior
+          # stamp forward rather than resetting to the escalation moment — otherwise the dashboard
+          # mis-reports "off since 07:55" when the box really went away at 05:45. Any other
+          # transition (awake->asleep, awake->off, wake->online) is a fresh episode -> now().
+          since: >-
+            {%- set new = trigger.json.state | default('') -%}
+            {%- if this is defined -%}
+              {%- set prev = this.state -%}
+              {%- set prev_since = this.attributes.since | default(None) -%}
+            {%- else -%}
+              {%- set prev = None -%}
+              {%- set prev_since = None -%}
+            {%- endif -%}
+            {%- if new == 'off-s5' and prev == 'asleep-s3' and prev_since not in [None, 'unknown', 'unavailable', ''] -%}
+            {{- prev_since -}}
+            {%- else -%}
+            {{- now().isoformat() -}}
+            {%- endif -%}
+
+  # (2) Friendly, dashboard-ready summary combining reachability + reported state.
+  - sensor:
+      - name: "Server status"
+        unique_id: server_status
+        state: >-
+          {% if is_state('switch.server_wol','on') %}Awake
+          {% else %}
+            {% set r = states('sensor.server_reported_state') %}
+            {% if r == 'asleep-s3' %}Asleep (S3)
+            {% elif r == 'off-s5' %}Off (S5)
+            {% else %}Offline{% endif %}
+          {% endif %}
+        icon: >-
+          {% if is_state('switch.server_wol','on') %}mdi:check-circle
+          {% elif is_state('sensor.server_reported_state','asleep-s3') %}mdi:power-sleep
+          {% else %}mdi:power-off{% endif %}
+        attributes:
+          # What kind of wake to expect — the bit that helps you decide to tap.
+          wake_type: >-
+            {% if is_state('switch.server_wol','on') %}—
+            {% elif is_state('sensor.server_reported_state','asleep-s3') %}instant (S3 resume in seconds)
+            {% elif is_state('sensor.server_reported_state','off-s5') %}cold boot (~1 min)
+            {% else %}unknown{% endif %}
+          # When the box entered its CURRENT state (local time). Awake -> when it woke/booted
+          # (reported_state.since while 'online'); asleep/off -> when it went down. The label on
+          # the card is just "Since", and Status says awake/asleep/off, so this reads correctly
+          # either way ("awake since 08:19" / "off since 05:45"). Guard: in the brief post-boot
+          # window where ping says up but the daemon's 'online' push hasn't landed yet (reported
+          # state still stale), show '—' rather than the old down-time.
+          since: >-
+            {% if is_state('switch.server_wol','on') and not is_state('sensor.server_reported_state','online') %}—
+            {% else %}
+              {% set s = state_attr('sensor.server_reported_state','since') %}
+              {% if s in [none,'unknown','unavailable',''] %}unknown
+              {% else %}{{ as_timestamp(s) | timestamp_custom('%a %H:%M', true) }}{% endif %}
+            {% endif %}
+          # How long it has been offline.
+          offline_for: >-
+            {% if is_state('switch.server_wol','on') %}—
+            {% else %}
+              {% set s = state_attr('sensor.server_reported_state','since') %}
+              {% if s in [none,'unknown','unavailable',''] %}unknown
+              {% else %}{{ relative_time(as_datetime(s)) }}{% endif %}
+            {% endif %}
+
+# --- Wake webhook: POST /api/webhook/wake-server -> send the magic packet --------------
+# POST-only (NOT GET) on purpose: a GET-wakeable URL on a flat network could be triggered
+# by browser link-prefetch, a link-unfurl bot, or a port/URL scanner — each spurious GET
+# would needlessly wake the server. The one-tap wake surface is the
+# switch.server_wol toggle (HA app / Lovelace), which POSTs. To wake from a script/shortcut:
+#   curl -X POST http://<home-assistant>:8123/api/webhook/wake-server
+automation:
+  - alias: "Server — wake on webhook"
+    id: server_wake_on_webhook
+    mode: single
+    trigger:
+      - platform: webhook
+        webhook_id: wake-server
+        local_only: true
+        allowed_methods: [POST]
+    action:
+      - service: switch.turn_on
+        target:
+          entity_id: switch.server_wol
+
+# --- Sample Lovelace card (paste into a dashboard; not loaded by this package) ----
+# type: entities
+# title: Server
+# entities:
+#   - entity: switch.server_wol
+#     name: Wake server
+#   - entity: sensor.server_status
+#     name: Status
+#   - type: attribute
+#     entity: sensor.server_status
+#     attribute: wake_type
+#     name: Wake type
+#   - type: attribute
+#     entity: sensor.server_status
+#     attribute: since
+#     name: Offline since
+#   - type: attribute
+#     entity: sensor.server_status
+#     attribute: offline_for
+#     name: Offline for

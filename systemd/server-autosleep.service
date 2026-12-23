@@ -1,0 +1,10 @@
+[Unit]
+Description=Server Auto Sleep: one idle power decision
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/autosleepd
+# never let a hung check wedge the run
+TimeoutStartSec=60

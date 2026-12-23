@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""test-claude-signal — the "can it say NO" check for dell-powerd's Claude session signal and the
+"""test-claude-signal — the "can it say NO" check for autosleepd's Claude session signal and the
 pane dedupe. Loads the daemon source as a module (nothing in it runs at import), points it at
 fixture files in a temp directory and checks each rule both ways. Touches nothing live."""
 import atexit, importlib.machinery, importlib.util, json, os, shutil, sys, tempfile, time
 
 sys.dont_write_bytecode = True
 here = os.path.dirname(os.path.abspath(__file__))
-loader = importlib.machinery.SourceFileLoader("dell_powerd", os.path.join(here, "..", "dell-powerd"))
-spec = importlib.util.spec_from_loader("dell_powerd", loader)
+loader = importlib.machinery.SourceFileLoader("autosleepd", os.path.join(here, "..", "autosleepd"))
+spec = importlib.util.spec_from_loader("autosleepd", loader)
 d = importlib.util.module_from_spec(spec)
 loader.exec_module(d)
 

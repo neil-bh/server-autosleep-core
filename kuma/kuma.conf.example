@@ -1,0 +1,32 @@
+# /etc/server-autosleep/kuma.conf  (install as mode 600, root:root)
+#
+# Credentials + selection for autosleep-kuma-suppress, which pauses/resumes the
+# Uptime Kuma monitors of services on this box around its sleep/poweroff cycle so they
+# don't false-alarm every time the box idles down.  If this file is absent the
+# feature stays dark (autosleepd simply skips it).
+#
+# The account below needs permission to pause/resume monitors (any Kuma admin
+# user).  If it has 2FA enabled this won't work with a static config — use an
+# admin account without 2FA, or a dedicated one.  The password NEVER appears in
+# logs or command output; keep this file mode 600.
+
+# Where Uptime Kuma runs. It must be on ANOTHER machine to be of any use.
+KUMA_URL=http://127.0.0.1:3001
+KUMA_USER=
+KUMA_PASS=
+
+# Optional: only if the account has 2FA (must be the *current* 6-digit code, not
+# the secret — static config can't track a rotating code, so prefer a no-2FA acct).
+KUMA_TOTP=
+
+# Monitor selection — a monitor is acted on if it matches EITHER:
+#   KUMA_TAG    : a Kuma tag applied to the monitor (the scalable way — tag every
+#                 monitor of this box 'autosleep' and this covers them all).
+#   KUMA_NAMES  : comma-separated case-insensitive substrings of the monitor name
+#                 (works immediately without setting up tags).
+KUMA_TAG=autosleep
+KUMA_NAMES=
+
+# Optional transport override (default: websocket). Set to 'polling' if a proxy
+# ever breaks the websocket upgrade.
+# KUMA_TRANSPORT=websocket
