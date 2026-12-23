@@ -1,0 +1,16 @@
+#!/usr/bin/python3
+# on-error: ignore
+# in-save-window: skip
+# timeout: 3
+# Claude Code add-on for server-autosleep: a Claude session is in use (activity log, or a live session that says busy).
+# The work is in autosleep_claude.py, which 'autosleep-addon enable claude' copies in beside this
+# file; see its first lines.
+import os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:                                   # a Python error would exit 1, which a check must keep for "busy"
+    import autosleep_claude
+    rc = autosleep_claude.check_sessions()
+except Exception:
+    rc = 2
+sys.exit(rc)

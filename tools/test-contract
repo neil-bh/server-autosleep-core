@@ -271,7 +271,7 @@ plugin("check", "70-ssh", "echo mine; exit 0"); plugin("check", "80-echo", "# in
 check("is_busy: a plug-in named like a built-in keeps its file name; busy outside the window",
       d.is_busy(), (True, "check echo: x", "early=e ssh=0 load1=0.00 late=l 70-ssh=mine echo=x"))
 check("is_busy: inside the save window a 'skip' check is left out", d.is_busy(ignore_claude=True),
-      (False, "idle", "early=e ssh=0 load1=0.00 claude=suppressed(S5-window) sess=suppressed(S5-window) late=l 70-ssh=mine echo=suppressed(S5-window)"))
+      (False, "idle", "early=e ssh=0 load1=0.00 late=l 70-ssh=mine echo=suppressed(S5-window)"))
 os.remove(os.path.join(d.CFG["CHECKS_DIR"], "70-ssh")); os.remove(os.path.join(d.CFG["CHECKS_DIR"], "80-echo"))
 plugin("check", "60-late", "echo l; exit 1")
 check("is_busy: a late plug-in says busy", d.is_busy()[:2], (True, "check late: l"))
@@ -345,107 +345,76 @@ check("...until it has worked once", runs(count), 3)
 d.hooks_going_down("pre-suspend", "asleep-s3", "instant wake", 1800); d.hooks_resume("awake")
 check("after a sleep every hook is told resume again", (runs(count), runs(count + ".good")), (4, 2))
 
-# ---------------------------------------------------------------- asking for time before a power-off
+# ---------------------------------------------------------------- the save window before a power-off
 CAP = d.S5_DEFER_CAP
-def hold(now, lead):
-    return d.s5_hook_hold(now, lead)[0]
-def until():
-    return d.read_ts(d._s5_hook_until_file())
+until = lambda: d.read_ts(d._s5_until_file())
+def cycles(lead, n, start=1000.0):
+    """s5_ready once a minute for n cycles. -> the answers."""
+    return [d.s5_ready(start + 60 * i, lead) for i in range(n)]
 
 fresh()
-check("no hooks: no delay, no state files", (hold(1000.0, 120), os.listdir(d.CFG["STATE_DIR"])), (False, []))
-
+check("no hooks: a window of 120 s is held, then the power-off may go ahead", cycles(120, 3), [False, False, True])
+check("...and the countdown shows when", d._s5_eta(1125.0, 120), 1120.0)
 fresh()
-rec = os.path.join(d.CFG["STATE_DIR"], "win")
-plugin("hook", "50-quiet", f"[ \"$1\" = s5-window-open ] && echo \"$AUTOSLEEP_WINDOW_AGE $AUTOSLEEP_LEAD_SECONDS\" >> {rec}; exit 0")
-check("a hook that asks for nothing does not delay", hold(1000.0, 120), False)
-hold(1060.0, 120)
-check("s5-window-open: age 0 first, then the age; lead given", open(rec).read().split("\n")[:2], ["0 120", "60 120"])
-hold(1120.0, 300)
-check("...the lead is the one in force", open(rec).read().split("\n")[2], "120 300")
-fresh(); rec2 = os.path.join(d.CFG["STATE_DIR"], "rec2")
-plugin("hook", "50-up", f"echo \"$1|$AUTOSLEEP_STATE|$AUTOSLEEP_DETAIL\" >> {rec2}; exit 0")
-d.hooks_resume("awake")
-check("resume: state 'online' and the detail the daemon gives", open(rec2).read().strip(), "resume|online|awake")
+check("a 600 s window is held for 600 s", cycles(600, 11), [False] * 10 + [True])
+fresh()
+check("window switched off: ready at once", d.s5_ready(1000.0, 0), True)
+fresh(); rec = os.path.join(d.CFG["STATE_DIR"], "rec")
+plugin("hook", "50-quiet", f"echo \"$1 $AUTOSLEEP_WINDOW_AGE $AUTOSLEEP_LEAD_SECONDS $AUTOSLEEP_CAN_DELAY\" >> {rec}; exit 0")
+check("window switched off: hooks are not shown a window", (d.s5_ready(1000.0, 0), os.path.exists(rec)), (True, False))
+check("a hook that asks for nothing does not delay", cycles(120, 3), [False, False, True])
+check("s5-window-open every cycle: age 0 first, then the age; the lead; delay allowed",
+      open(rec).read().splitlines(), ["s5-window-open 0 120 1", "s5-window-open 60 120 1", "s5-window-open 120 120 1"])
+check("the save window counts as open from the first cycle", (d._s5_window_active(1130.0), d._s5_window_active(1120.0 + d.S5_SEEN_MAX + 1)), (True, False))
 
-fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo delay; exit 0")
-check("'delay' holds the power-off", hold(1000.0, 120), True)
-check("...for one save window", until(), 1120.0)
-check("...still held inside it", hold(1060.0, 120), True)
-check("...and released when it has run out", hold(1121.0, 120), False)
-
-fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo 'delay 45'; exit 0")
-check("'delay N' holds for N seconds", (hold(1000.0, 120), until(), hold(1046.0, 120)), (True, 1045.0, False))
-
-fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo 'delay 99999'; exit 0")
-check("a delay longer than the save window is cut to it", (hold(1000.0, 120), until()), (True, 1120.0))
-check("...and that is logged", any("cut to the save window (120s)" in l for l in logs), True)
-check("asking again restarts the window", (hold(1060.0, 120), until()), (True, 1180.0))
-t0 = 1000.0 + 120 + CAP
-for tick in range(1120, int(t0), 60):                 # the hooks see the pending power-off every cycle
-    hold(float(tick), 120)
-check("asking is still granted at the cap", (hold(t0, 120), until()), (True, t0 + 120))
-check("past the cap it is refused", hold(t0 + 60, 120), True)        # the last grant is still running...
-check("...the deadline no longer moves", until(), t0 + 120)
-check("...so the power-off goes ahead when that grant runs out", hold(t0 + 121, 120), False)
-check("...and the refusal is logged", any("refused (deferral cap reached)" in l for l in logs), True)
-check("a hook that asks every cycle is bounded by window + cap + window", (t0 + 120) - 1000.0, 120 + CAP + 120)
-
-fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
-check("with the save window off, a delay is refused", (hold(1000.0, 0), until()), (False, None))
-check("...and logged", any("refused (the save window is switched off)" in l for l in logs), True)
-
-fresh(); plugin("hook", "50-junk", "echo 'delay soon'; echo 'DELAY 50'; echo 'delay -5'; echo ' delay 30 seconds'; exit 0")
-check("anything that is not exactly 'delay' or 'delay N' asks for nothing", (hold(1000.0, 120), until()), (False, None))
-
-fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
-hold(1000.0, 120); d.clear_s5_warn()
-check("a cancelled power-off forgets the delay", [f for f in os.listdir(d.CFG["STATE_DIR"]) if f.startswith("s5_hook")], [])
-
-fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 0 ] && echo delay; exit 0")
-d.write_ts(d._s5_hook_until_file(), 999999.0); d.write_ts(d._s5_hook_episode_file(), 100.0); d.write_ts(d._s5_hook_seen_file(), 300.0)
-check("a delay left over from a power-off the hooks last saw over 10 minutes ago is not honoured", (hold(1000.0, 120), until()), (True, 1120.0))
-
+fresh(); plugin("hook", "50-ask", "[ \"$AUTOSLEEP_WINDOW_AGE\" = 60 ] && echo delay; exit 0")
+check("'delay' restarts a full window from now", (cycles(120, 5), until()), ([False, False, False, True, True], 1180.0))
+fresh(); plugin("hook", "50-ask", "[ \"$AUTOSLEEP_WINDOW_AGE\" = 60 ] && echo 'delay 90'; exit 0")
+check("'delay N' holds N seconds from now", (cycles(120, 4), until()), ([False, False, False, True], 1150.0))
+fresh(); plugin("hook", "50-ask", "[ \"$AUTOSLEEP_WINDOW_AGE\" = 60 ] && echo 'delay 10'; exit 0")
+check("a short delay never shortens the window", (cycles(120, 3), until()), ([False, False, True], 1120.0))
+fresh(); plugin("hook", "50-ask", "[ \"$AUTOSLEEP_WINDOW_AGE\" = 60 ] && echo 'delay 99999'; exit 0")
+check("a long delay is cut to one window", (cycles(120, 5), until()), ([False, False, False, True, True], 1180.0))
+check("...and the journal says so", any("cut to the save window (120s)" in l for l in logs), True)
+fresh(); plugin("hook", "50-a", "echo 'delay 30'; exit 0"); plugin("hook", "60-b", "echo 'delay 100'; exit 0")
+d.s5_ready(1000.0, 120); d.s5_ready(1060.0, 120)
+check("two hooks: the longer delay counts", until(), 1160.0)
+for junk in ("delay -5", "delay 1.5", "Delay", "delay 5 6", "please delay", "delayed"):
+    fresh(); plugin("hook", "50-junk", f"echo '{junk}'; exit 0")
+    check(f"'{junk}' is not a request", (cycles(120, 3), until()), ([False, False, True], 1120.0))
 fresh(); plugin("hook", "50-fails", "echo delay; exit 7")
-check("a hook that fails is ignored, its delay too", (hold(1000.0, 120), until()), (False, None))
+check("a hook that fails is ignored, its delay too", cycles(120, 3), [False, False, True])
+fresh(); plugin("hook", "50-slow", "echo delay; sleep 30")
+d.CFG["PLUGIN_TIMEOUT"] = 0.3
+check("a hook that hangs is ignored, its delay too", cycles(120, 3), [False, False, True])
 
-# the gate before a power-off, with the built-in Claude warning finding no sessions
-fresh(); plugin("hook", "50-ask", "[ \"$1\" = s5-window-open ] && [ \"$AUTOSLEEP_WINDOW_AGE\" = 120 ] && echo delay; exit 0")
-d.claude_panes = lambda: []
-got = [d.s5_ready(1000.0 + 60 * i, 120) for i in range(5)]
-check("s5_ready: the window (2 cycles), then a hook's delay (2 more), then go", got, [False, False, False, False, True])
-fresh()
-check("s5_ready without hooks is unchanged: one window", [d.s5_ready(1000.0 + 60 * i, 120) for i in range(3)], [False, False, True])
-fresh(); plugin("hook", "50-ask", "echo delay; exit 0")
-check("s5_ready with the window off ignores hooks' delays", d.s5_ready(1000.0, 0), True)
-
-fresh(); plugin("hook", "50-quiet", "exit 0")
-warned = []
-d.notify_claude_shutdown = lambda lead, panes=None, final=False: warned.append(final)
-d.claude_panes = lambda: ["/s\t%1"]
-d.write_ts(d._s5_hook_episode_file(), 900.0); d.write_ts(d._s5_hook_seen_file(), 940.0)
-d.write_ts(d._s5_warn_file(), 100.0)                  # a Claude warning from before the hooks first saw this power-off,
-d._write_warned_panes(["/s\t%1"]); d.write_ts(d._s5_episode_file(), 100.0)   # ...to this same session
-check("hooks watching a power-off never make an older Claude warning count: sessions are warned afresh",
-      (d.s5_ready(1000.0, 120), warned, d.read_ts(d._s5_warn_file())), (False, [False], 1000.0))
-
-def held_for(lead, panes_at, limit=40000):
-    """Seconds s5_ready holds a power-off against a hook that asks for a delay every cycle."""
-    warned = []
-    d.notify_claude_shutdown = lambda lead, panes=None, final=False: warned.append(final)
-    for i in range(limit // 60):
-        d.claude_panes = lambda i=i: panes_at(i)
-        if d.s5_ready(1000.0 + 60 * i, lead):
-            return 60 * i, warned
-    return None, warned
 for lead in (120, 600):
-    fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
-    took, warned = held_for(lead, lambda i: ["/s\t%1"])
-    check(f"a hook asking every cycle is bounded (window {lead}s, one Claude session)", took is not None and took <= 2 * lead + CAP + 60, True)
-    check("...and the Claude sessions are warned once at the start and once at the end, not over again", warned, [False, True])
-    fresh(); plugin("hook", "50-greedy", "[ \"$1\" = s5-window-open ] && echo delay; exit 0")
-    took, _ = held_for(lead, lambda i: ["/s\t%%%d" % (i // 31)])       # a new Claude session every 31 minutes
-    check(f"...also when new Claude sessions keep appearing (window {lead}s)", took is not None and took <= 2 * lead + CAP + 60, True)
+    fresh(); plugin("hook", "50-greedy", "echo delay; exit 0")
+    got = cycles(lead, (lead + CAP) // 60 + 3)
+    check(f"a hook asking every cycle is held off for the window plus the cap, then overruled (window {lead}s)",
+          got.index(True) * 60, lead + CAP + 60)
+    check("...and it is told when asking is no use any more",
+          open(rec).read() if False else any("refused (deferral cap reached)" in l for l in logs), True)
+fresh(); plugin("hook", "50-rec", f"echo \"$AUTOSLEEP_WINDOW_AGE $AUTOSLEEP_CAN_DELAY\" >> {os.path.join(d.CFG['STATE_DIR'], 'rec')}; echo delay; exit 0")
+cycles(120, (120 + CAP) // 60 + 2)
+check("AUTOSLEEP_CAN_DELAY is 0 once the cap is reached", open(os.path.join(d.CFG["STATE_DIR"], "rec")).read().splitlines()[-2:], [f"{120 + CAP} 1", f"{120 + CAP + 60} 0"])
+
+fresh()
+d.s5_ready(1000.0, 120); d.s5_ready(1060.0, 120)
+check("a pending power-off not looked at for 10 minutes is over: the next one gets a whole window",
+      (d.s5_ready(1060.0 + d.S5_SEEN_MAX + 60, 120), until()), (False, 1060.0 + d.S5_SEEN_MAX + 60 + 120))
+fresh(); d.s5_ready(1000.0, 120); note = os.path.join(d.CFG["STATE_DIR"], "s5_a_hooks_note"); open(note, "w").close()
+other = os.path.join(d.CFG["STATE_DIR"], "last_active"); open(other, "w").close()
+d.clear_s5_warn()
+check("when it is over the daemon forgets it, and removes hooks' s5_* notes, and nothing else",
+      (d._s5_window_active(1010.0), os.path.exists(note), os.path.exists(other), d.s5_ready(1060.0, 120)), (False, False, True, False))
+fresh(); d.write_ts(d._s5_episode_file(), 1000.0); d.write_ts(d._s5_seen_file(), 1060.0); d.write_ts(d._s5_until_file(), 999999.0)
+check("an absurd 'until' stamp cannot hold the power-off: a full window from now at most", (d.s5_ready(1120.0, 120), until()), (False, 1240.0))
+fresh(); real_run_hooks = d.run_hooks
+def boom(*a, **k): raise RuntimeError("x")
+d.run_hooks = boom
+got = cycles(120, (120 + CAP) // 60 + 3); d.run_hooks = real_run_hooks
+check("if the window code itself fails it holds, never powers off without a window (and is not tested beyond that)", got[:3], [False, False, False])
 
 # ---------------------------------------------------------------- the daemon really calls the hooks
 class FakeTime:                                       # the daemon's clock, set by the test
@@ -459,8 +428,6 @@ class FakeSubprocess:                                 # nothing here can suspend
     run = staticmethod(lambda cmd, **kw: FakeSubprocess.ran.append(cmd[:3]))
 d.subprocess, d.time = FakeSubprocess, FakeTime
 d.load_config = lambda: None
-d.notify_claude_shutdown = lambda lead, panes=None, final=False: 0
-d.claude_panes = lambda: []
 d.is_busy = lambda ignore_claude=False: (False, "idle", "")
 d.CFG.update(BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER=7200,
              ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, CLAUDE_WARN_LEAD=600, RESUME_GRACE=900)
@@ -534,12 +501,11 @@ for tool in ("logger", "systemctl"):                  # the hook must not reach 
     os.chmod(os.path.join(bindir, tool), 0o755)
 with open(os.path.join(conf, "config"), "w") as f:
     f.write(f"STATE_DIR={d.CFG['STATE_DIR']}\nRTC_WAKEALARM={os.path.join(root, 'rtc')}\nNIC=\n")
-stamps = ("s5_warned_at", "s5_hook_until", "s5_hook_episode", "s5_hook_seen", "hooks_resumed")
+stamps = ("s5_episode_start", "s5_until", "s5_seen", "s5_a_hooks_note", "hooks_resumed")
 for s_ in stamps:
     d.write_ts(os.path.join(d.CFG["STATE_DIR"], s_), 1.0)
-check("the hook-delay stamps the daemon keeps are the ones the sleep hook knows",
-      {os.path.basename(f()) for f in (d._s5_hook_until_file, d._s5_hook_episode_file, d._s5_hook_seen_file, d._hooks_resumed_file)},
-      set(stamps[1:]))
+check("the stamps the daemon keeps for a window are all named s5_*, which is what the sleep hook clears",
+      {os.path.basename(f()) for f in (d._s5_episode_file, d._s5_until_file, d._s5_seen_file)}, set(stamps[:3]))
 sp.run(["bash", os.path.join(here, "..", "systemd", "system-sleep-autosleep"), "post", "suspend"],
        env={"AUTOSLEEP_CONFIG_DIR": conf, "PATH": bindir + ":/usr/bin:/bin"}, timeout=20)
 check("a resume clears the save window, any hook delay, and the 'resume already told' list",

@@ -28,6 +28,9 @@ try:
     key = open(config("JELLYFIN_KEY_FILE", os.path.join(CONF_DIR, "jellyfin.key"))).read().strip()
 except OSError:
     key = ""
+except Exception:                      # anything else: an error (exit 2), never Python's own exit 1, which means busy
+    print("ERR(config)")
+    sys.exit(2)
 if not key:
     print("off")
     sys.exit(0)

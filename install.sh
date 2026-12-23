@@ -125,7 +125,7 @@ for d in "$SRC"/addons/*/; do
     install -d "$LIB/addons/$n/$sub"
     install -m 0755 "$d$sub"/* "$LIB/addons/$n/$sub/"
   done
-  for f in "$d"README.md "$d"*.yaml "$d"*.example; do
+  for f in "$d"README.md "$d"*.yaml "$d"*.example "$d"*.py; do
     [ -f "$f" ] && install -m 0644 "$f" "$LIB/addons/$n/"
   done
   echo "  + $n"
