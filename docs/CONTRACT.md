@@ -126,7 +126,8 @@ save window) for `s5-window-open`.
 **A hook can never stop the machine going down, and can slow it by seconds at most.** Each hook may
 run for `PLUGIN_TIMEOUT` (3) seconds, and all hooks in one run of the daemon, whatever the events,
 share 10 seconds of running time. A hook that fails, hangs or is skipped for lack of time is logged and otherwise
-ignored. Keep hooks short; for slow work see "Time and background work" above.
+ignored. A hook may set its own limit with a `# timeout: N` line, as a check does;
+the 10 seconds for all hooks still holds. Keep hooks short; for slow work see "Time and background work" above.
 
 **`resume` is repeated until it works.** A hook is run with `resume` every cycle until it has exited
 `0` once, then not again until the next sleep or boot. So a hook whose far end is briefly out of

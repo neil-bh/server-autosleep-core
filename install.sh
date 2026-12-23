@@ -95,10 +95,8 @@ SSH_IDLE_GRACE=3600      # inbound SSH connection with no received data (no keys
 CLAUDE_WARN_LEAD=600     # before an S5 cold poweroff, warn running Claude Code sessions (tmux panes
                          # running 'claude') to save to memory, and hold S5 at least this long as a save
                          # window (a session can also run 'autosleep-hold on' to cancel). 0 == disabled.
-# Push power-state transitions (online/asleep-s3/off-s5) to Home Assistant so a dashboard can tell
-# S3 (instant wake) from S5 (cold boot). Best-effort, 3 s cap, fail-open. Unset == disabled.
-# See homeassistant/README.md.
-#HA_STATE_WEBHOOK=http://<home-assistant>:8123/api/webhook/server-state-report
+# Add-ons (Home Assistant, Jellyfin, Uptime Kuma) keep their settings in this file too:
+# see 'autosleep-addon list' and the README.md of each under /usr/local/lib/server-autosleep/addons.
 EOF
 fi
 
@@ -117,17 +115,32 @@ if [ -n "$OLD_NIC" ] && [ "$OLD_NIC" != "$NIC" ]; then
   echo "  + NIC changed in $ETC/config: $OLD_NIC -> $NIC"
 fi
 
-echo "== kuma-suppress helper (Node — pauses this box's Uptime Kuma monitors on sleep; optional) =="
+echo "== bundled add-ons (all OFF until 'autosleep-addon enable NAME') =="
 LIB="$ROOT/usr/local/lib/server-autosleep"
-install -d "$LIB"
-install -m 0644 "$SRC/kuma/package.json"     "$LIB/package.json"
-install -m 0644 "$SRC/kuma/kuma-suppress.js" "$LIB/kuma-suppress.js"
+install -d "$LIB/addons"
+for d in "$SRC"/addons/*/; do
+  n=$(basename "$d")
+  for sub in checks.d hooks.d; do
+    [ -d "$d$sub" ] || continue
+    install -d "$LIB/addons/$n/$sub"
+    install -m 0755 "$d$sub"/* "$LIB/addons/$n/$sub/"
+  done
+  for f in "$d"README.md "$d"*.yaml "$d"*.example; do
+    [ -f "$f" ] && install -m 0644 "$f" "$LIB/addons/$n/"
+  done
+  echo "  + $n"
+done
+install -m 0755 "$SRC/autosleep-addon" "$ROOT/usr/local/bin/autosleep-addon"
+
+# The Uptime Kuma add-on's helper (Node). Installed either way; it does nothing without kuma.conf.
+install -m 0644 "$SRC/addons/kuma/package.json"     "$LIB/package.json"
+install -m 0644 "$SRC/addons/kuma/kuma-suppress.js" "$LIB/kuma-suppress.js"
 if [ -n "$ROOT" ]; then
   echo "  (staged: npm install not run)"
 elif command -v npm >/dev/null 2>&1; then
   ( cd "$LIB" && npm install --omit=dev --no-audit --no-fund >/dev/null 2>&1 ) \
-    && echo "  + npm deps (socket.io-client) installed" \
-    || echo "  ! npm install failed — autosleep-kuma-suppress will no-op until deps are present"
+    && echo "  + npm deps for the Uptime Kuma add-on (socket.io-client) installed" \
+    || echo "  ! npm install failed: the Uptime Kuma add-on will not work until its deps are present"
 else
   echo "  (npm not found: fine unless you want the Uptime Kuma add-on)"
 fi
@@ -136,9 +149,7 @@ cat > "$ROOT/usr/local/bin/autosleep-kuma-suppress" <<'EOF'
 exec node /usr/local/lib/server-autosleep/kuma-suppress.js "$@"
 EOF
 chmod 0755 "$ROOT/usr/local/bin/autosleep-kuma-suppress"
-# Creds template only — the real kuma.conf (mode 600) is created by hand; absent -> the feature stays dark.
-install -m 0644 "$SRC/kuma/kuma.conf.example" "$ETC/kuma.conf.example"
-echo "  -> to use it: cp $ETC/kuma.conf.example $ETC/kuma.conf; chmod 600 it; fill KUMA_URL/KUMA_USER/KUMA_PASS"
+install -m 0644 "$SRC/addons/kuma/kuma.conf.example" "$ETC/kuma.conf.example"
 
 if [ -n "$ROOT" ]; then
   echo

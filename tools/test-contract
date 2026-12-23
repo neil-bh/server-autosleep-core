@@ -262,22 +262,21 @@ check("AUTOSLEEP_ARMED is 1 when armed", "AUTOSLEEP_ARMED=1" in open(envf).read(
 fresh()
 calls = []
 d.keepawake_active = lambda now: False
-d.media_streaming = lambda: (calls.append("media"), (False, "off"))[1]
 d.ssh_active_count = lambda grace: (calls.append("ssh"), (0, "0"))[1]
 d.loadavg1 = lambda: (calls.append("load"), 0.0)[1]
 d.CFG["CLAUDE_ACTIVITY_IDLE"] = 0; d.CFG["CLAUDE_EVENT_IDLE"] = 0
 plugin("check", "10-early", "echo e; exit 0"); plugin("check", "60-late", "echo l; exit 0")
-check("is_busy: idle with two quiet plug-ins", d.is_busy(), (False, "idle", "media=off early=e ssh=0 load1=0.00 late=l"))
+check("is_busy: idle with two quiet plug-ins", d.is_busy(), (False, "idle", "early=e ssh=0 load1=0.00 late=l"))
 plugin("check", "70-ssh", "echo mine; exit 0"); plugin("check", "80-echo", "# in-save-window: skip\necho x; exit 1")
 check("is_busy: a plug-in named like a built-in keeps its file name; busy outside the window",
-      d.is_busy(), (True, "check echo: x", "media=off early=e ssh=0 load1=0.00 late=l 70-ssh=mine echo=x"))
+      d.is_busy(), (True, "check echo: x", "early=e ssh=0 load1=0.00 late=l 70-ssh=mine echo=x"))
 check("is_busy: inside the save window a 'skip' check is left out", d.is_busy(ignore_claude=True),
-      (False, "idle", "media=off early=e ssh=0 load1=0.00 claude=suppressed(S5-window) sess=suppressed(S5-window) late=l 70-ssh=mine echo=suppressed(S5-window)"))
+      (False, "idle", "early=e ssh=0 load1=0.00 claude=suppressed(S5-window) sess=suppressed(S5-window) late=l 70-ssh=mine echo=suppressed(S5-window)"))
 os.remove(os.path.join(d.CFG["CHECKS_DIR"], "70-ssh")); os.remove(os.path.join(d.CFG["CHECKS_DIR"], "80-echo"))
 plugin("check", "60-late", "echo l; exit 1")
 check("is_busy: a late plug-in says busy", d.is_busy()[:2], (True, "check late: l"))
 del calls[:]; plugin("check", "10-early", "echo e; exit 1")
-check("is_busy: an early plug-in says busy before SSH and load are asked", (d.is_busy()[1], calls), ("check early: e", ["media"]))
+check("is_busy: an early plug-in says busy before SSH and load are asked", (d.is_busy()[1], calls), ("check early: e", []))
 d.keepawake_active = lambda now: True
 check("is_busy: a manual hold still comes first", d.is_busy(), (True, "keep-awake flag set", "keepawake=ON"))
 
@@ -316,15 +315,18 @@ for n in ("10-a", "20-b", "30-c"):
 t = time.monotonic(); res = [rc for _, rc, _ in d.run_hooks("resume")] + [rc for _, rc, _ in d.run_hooks("pre-suspend")]
 took = time.monotonic() - t
 check("all hooks in one run share one time budget, across events", (res, took < 0.6 + d.KILL_WAIT + 0.4), ([0, None, None, None, None, None], True))
+fresh(); d.CFG["PLUGIN_TIMEOUT"] = 0.3; d.HOOKS_BUDGET = saved
+plugin("hook", "10-long", "# timeout: 2\nsleep 0.8"); plugin("hook", "20-short", "sleep 0.8"); plugin("hook", "30-typo", "# timeout: lots\nexit 0")
+check("a hook may set its own time limit; a bad header only loses that", [rc for _, rc, _ in d.run_hooks("resume")], [0, None, 0])
 fresh(); d.HOOKS_BUDGET = 0.6; plugin("hook", "10-a", "exit 0")
 r1 = d.run_hooks("s5-window-open"); time.sleep(0.8); r2 = d.run_hooks("s5-final")
 check("...but the daemon's own slow work in between does not use it up", [rc for _, rc, _ in r1 + r2], [0, 0])
 fresh(); d.CHECKS_BUDGET, saved_cb = 0.6, d.CHECKS_BUDGET
 plugin("check", "20-a", "exit 0"); plugin("check", "70-b", "exit 0")
-d.media_streaming = lambda: (time.sleep(0.8), (False, "off"))[1]
+d.ssh_active_count = lambda grace: (time.sleep(0.8), (0, "0"))[1]
 d.keepawake_active = lambda now: False
 check("a slow built-in check does not use up the plug-in checks' time", d.is_busy()[:2], (False, "idle"))
-d.CHECKS_BUDGET = saved_cb; d.media_streaming = lambda: (False, "off")
+d.CHECKS_BUDGET = saved_cb; d.ssh_active_count = lambda grace: (0, "0")
 d.HOOKS_BUDGET = saved
 d.CFG["HOOKS_DIR"] = os.path.join(root, "does-not-exist")
 check("no hooks directory is fine", d.run_hooks("resume"), [])
@@ -457,11 +459,10 @@ class FakeSubprocess:                                 # nothing here can suspend
     run = staticmethod(lambda cmd, **kw: FakeSubprocess.ran.append(cmd[:3]))
 d.subprocess, d.time = FakeSubprocess, FakeTime
 d.load_config = lambda: None
-d.KUMA_CONF = os.path.join(root, "no-kuma.conf")
 d.notify_claude_shutdown = lambda lead, panes=None, final=False: 0
 d.claude_panes = lambda: []
 d.is_busy = lambda ignore_claude=False: (False, "idle", "")
-d.CFG.update(HA_STATE_WEBHOOK="", BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER=7200,
+d.CFG.update(BROADCAST=0, SUSPEND_IDLE=1800, POWEROFF_IDLE=10800, ESCALATE_AFTER=7200,
              ESCALATE_GRACE=0, ESCALATE_WARN_LEAD=120, CLAUDE_WARN_LEAD=600, RESUME_GRACE=900)
 def daemon_run(now, armed, **stamps):
     """One run of main() at `now`; returns the events the hook saw and the commands the daemon issued."""

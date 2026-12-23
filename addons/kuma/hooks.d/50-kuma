@@ -1,0 +1,16 @@
+#!/bin/sh
+# timeout: 7
+# Uptime Kuma add-on for server-autosleep: pause this machine's monitors before it sleeps or
+# powers off, resume them when it is back, so a planned sleep is not reported as an outage.
+# Does nothing until <config dir>/kuma.conf exists (see kuma.conf.example).
+# A failed 'resume' exits non-zero, so the daemon runs it again next cycle until it works.
+[ -f "${AUTOSLEEP_CONFIG_DIR:-/etc/server-autosleep}/kuma.conf" ] || exit 0
+case "$1" in
+  resume)               act=resume ;;
+  pre-suspend|s5-final) act=pause ;;
+  *)                    exit 0 ;;
+esac
+msg=$("${AUTOSLEEP_KUMA_HELPER:-autosleep-kuma-suppress}" "$act" 2>&1 >/dev/null)
+rc=$?
+[ -n "$msg" ] && [ -z "${AUTOSLEEP_NO_SYSLOG:-}" ] && logger -t autosleep-kuma -- "$act: $(printf '%s' "$msg" | tr '\n' '|')"
+exit $rc

@@ -1,0 +1,46 @@
+#!/usr/bin/python3
+# on-error: ignore
+# timeout: 3
+"""Jellyfin add-on for server-autosleep: the machine is in use while Jellyfin has something
+loaded to play, playing or paused (a paused viewer comes back, and a sleep would cut them off).
+
+Reads JELLYFIN_URL (default http://127.0.0.1:8096) and JELLYFIN_KEY_FILE (default
+<config dir>/jellyfin.key, a mode-600 file holding an API key) from <config dir>/config. The key
+is read on every run, so changing it needs no restart. No key: the check says "off" and asks
+nothing. An error (Jellyfin down or unreachable) means NOT busy, by the header above: a Jellyfin
+that cannot be reached has no viewer, and it must never keep the machine up."""
+import json, os, re, sys, urllib.request
+
+def config(key, default=""):
+    """The value of KEY in the daemon's config file (same rules as the daemon; last one wins)."""
+    val = default
+    try:
+        for line in open(os.path.join(CONF_DIR, "config")):
+            m = re.match(r"""\s*([A-Z0-9_]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s#]\S*))""", line)
+            if m and m.group(1) == key:
+                val = next(g for g in m.groups()[1:] if g is not None)
+    except OSError:
+        pass
+    return val
+
+CONF_DIR = os.environ.get("AUTOSLEEP_CONFIG_DIR", "/etc/server-autosleep")
+try:
+    key = open(config("JELLYFIN_KEY_FILE", os.path.join(CONF_DIR, "jellyfin.key"))).read().strip()
+except OSError:
+    key = ""
+if not key:
+    print("off")
+    sys.exit(0)
+try:
+    req = urllib.request.Request(config("JELLYFIN_URL", "http://127.0.0.1:8096").rstrip("/") + "/Sessions",
+                                 headers={"Authorization": f'MediaBrowser Token="{key}"'})
+    data = json.load(urllib.request.urlopen(req, timeout=2))
+    playing = sum(1 for s in data if s.get("NowPlayingItem"))
+except Exception as e:
+    print(f"ERR({type(e).__name__})")
+    sys.exit(2)
+print(f"{playing} playing")
+if playing:
+    print(f"media stream playing ({playing} playing)")
+    sys.exit(1)
+sys.exit(0)
