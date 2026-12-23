@@ -2,7 +2,7 @@
 
 Three plug-ins use it (see the files beside it):
   checks.d/60-claude   a Claude session in a tmux pane has a real turn in its transcript lately
-  checks.d/61-sess     a Claude session has a real event in its activity log, or says it is busy
+  checks.d/61-sess     a live Claude session's own status file says it is busy
   hooks.d/10-claude    before an S5 power-off, type a "save your work" message into every Claude
                        session, again to any session that appears during the window (asking the
                        daemon to restart the window for it), and once more as the machine goes.
@@ -12,8 +12,10 @@ window ('in-save-window: skip'): there, activity is the answer to the warning, n
 
 Settings, in <config dir>/config (all optional):
   CLAUDE_ACTIVITY_IDLE  300    s. First check: how recent a transcript turn counts. 0 = check off.
-  CLAUDE_EVENT_IDLE     600    s. Second check: how recent an activity-log event counts. 0 = off.
-  CLAUDE_BUSY_MAX       21600  s. A "busy" session file older than this no longer counts. 0 = no limit.
+  CLAUDE_SESSION_CHECK  1      Second check on (1) or off (0).
+  CLAUDE_BUSY_MAX       3600   s. A "busy" status older than this no longer counts. 0 = no limit. A session
+                               stopped at a prompt still says busy, so this is also how long an unanswered
+                               question can keep the machine up.
   CLAUDE_USER_HOME      ""     Whose ~/.claude to read. "" = every user who owns a tmux server.
   NAME, HOST, HOLD_CMD         Used in the message text (the daemon's own keys).
 """
@@ -21,7 +23,7 @@ import datetime, glob, json, os, pwd, re, socket, stat, subprocess, sys, time
 
 CONF_DIR = os.environ.get("AUTOSLEEP_CONFIG_DIR", "/etc/server-autosleep")
 STATE_DIR = os.environ.get("AUTOSLEEP_STATE_DIR", "/run/server-autosleep")
-CFG = {"CLAUDE_ACTIVITY_IDLE": 300, "CLAUDE_EVENT_IDLE": 600, "CLAUDE_BUSY_MAX": 21600, "CLAUDE_USER_HOME": "",
+CFG = {"CLAUDE_ACTIVITY_IDLE": 300, "CLAUDE_SESSION_CHECK": 1, "CLAUDE_BUSY_MAX": 3600, "CLAUDE_USER_HOME": "",
        "NAME": "server-autosleep", "HOST": "", "HOLD_CMD": "autosleep-hold"}
 
 def load_config():
@@ -181,42 +183,6 @@ def claude_active_count(idle_thresh):
             continue
     return active, f"{active}/{total} panes active <{idle_thresh}s"
 
-_EVENT_TYPES = ("UserPromptSubmit", "Tool", "SubagentStart", "SubagentStop", "Stop")
-# Activity-log events that mean a session is DOING something. Deliberately not: Notification
-# ("waiting for input" fires on an idle session), SessionStart/SessionEnd, Msg, AgentDone, and
-# PreCompact/Compact (a session can be compacted while idle). Same lesson as _last_real_activity:
-# never key on the file's mtime, only on rows that mean work.
-
-def _scan_activity_log(path):
-    """(last_real, waiting) from the tail of one activity log.
-    last_real: epoch of the newest real event (see _EVENT_TYPES), or None.
-    waiting: the short session ids ("sid") whose NEWEST row is a Notification, i.e. sessions that
-    are stopped at a permission prompt or a question, waiting for a person."""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, 2); size = f.tell()
-            f.seek(max(0, size - 32768))
-            lines = f.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return None, set()
-    last_real, newest_ev = None, {}
-    for line in reversed(lines):                       # newest first
-        try:
-            row = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(row, dict):
-            continue
-        sid = row.get("sid")
-        if isinstance(sid, str) and sid not in newest_ev:
-            newest_ev[sid] = row.get("ev")
-        if last_real is None and row.get("ev") in _EVENT_TYPES:
-            try:
-                last_real = float(row["ts"])
-            except (KeyError, TypeError, ValueError):
-                pass
-    return last_real, {sid for sid, ev in newest_ev.items() if ev == "Notification"}
-
 def _stat_start(stat_text):
     """Start time (clock ticks since boot) from the text of /proc/<pid>/stat: field 22, counted
     after the LAST ')' because the command name (field 2) may itself contain spaces and brackets."""
@@ -245,28 +211,18 @@ def _claude_homes():
             homes.append(h)
     return homes
 
-def claude_session_count(event_idle, busy_max, now=None):
-    """(n, detail) -- n = Claude sessions in use by either rule:
-      * its activity log (<home>/.local/state/claude-activity/<project-id>.jsonl) has a real event
-        newer than event_idle seconds;
-      * a session file (<home>/.claude/sessions/<pid>.json) says status "busy", its process is alive
-        (and is the same process: start time matches), that status is younger than busy_max, and
-        the session is not stopped waiting for a person (its newest activity row is a Notification:
-        a permission prompt or a question keeps the turn open, so the status stays "busy", but
-        nothing is running and S3 loses nothing).
+def claude_session_count(busy_max, now=None, waiting=()):
+    """(n, detail) -- n = Claude sessions whose own session file (<home>/.claude/sessions/<pid>.json)
+    says status "busy", whose process is alive (and is the same process: start time matches), and
+    whose status is younger than busy_max (0 = no limit). This catches what the pane check cannot:
+    a session not in tmux, and one long tool call that writes no transcript row for minutes.
+    `waiting` is for a caller that knows more than this add-on does: the first 8 characters of the
+    ids of sessions that are stopped at a prompt, waiting for a person. Those are left out.
     Stale files, dead pids and idle sessions count for nothing, so an open-but-idle session never
     holds the box awake. Best-effort per file; like claude_active_count this does NOT fail-safe-busy."""
     now = time.time() if now is None else now
-    homes = _claude_homes()
-    recent = 0
-    waiting = set()
-    for path in [p for h in homes for p in glob.glob(os.path.join(h, ".local/state/claude-activity", "*.jsonl"))]:
-        ts, w = _scan_activity_log(path)
-        waiting |= w
-        if ts is not None and 0 <= (now - ts) < event_idle:
-            recent += 1
     busy = 0
-    for path in [p for h in homes for p in glob.glob(os.path.join(h, ".claude/sessions", "*.json"))]:
+    for path in [p for h in _claude_homes() for p in glob.glob(os.path.join(h, ".claude/sessions", "*.json"))]:
         try:
             with open(path) as f:
                 d = json.load(f)
@@ -285,7 +241,7 @@ def claude_session_count(event_idle, busy_max, now=None):
             busy += 1
         except Exception:
             continue
-    return max(recent, busy), f"{recent} recent<{event_idle}s,{busy} busy"
+    return busy, f"{busy} busy"
 
 
 # ---- the save warning --------------------------------------------------------
@@ -417,10 +373,10 @@ def check_active():
 
 def check_sessions():
     load_config()
-    if CFG["CLAUDE_EVENT_IDLE"] <= 0:
+    if CFG["CLAUDE_SESSION_CHECK"] <= 0:
         print("off"); return 0
-    n, detail = claude_session_count(CFG["CLAUDE_EVENT_IDLE"], CFG["CLAUDE_BUSY_MAX"])
+    n, detail = claude_session_count(CFG["CLAUDE_BUSY_MAX"])
     print(detail)
     if n > 0:
-        print(f"{n} Claude session(s) in use (activity log / busy status)"); return 1
+        print(f"{n} Claude session(s) in use (busy status)"); return 1
     return 0

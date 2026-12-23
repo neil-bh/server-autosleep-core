@@ -4,8 +4,8 @@ For a machine that runs [Claude Code](https://claude.com/claude-code) sessions i
 
 - **Two extra "in use" checks.** A session that is working keeps the machine awake even when
   nobody is typing: `claude=` looks at each tmux pane running `claude` for a real turn in its
-  transcript in the last 5 minutes; `sess=` looks for a real event in a session's activity log in
-  the last 10 minutes, or a live session whose file says `busy`.
+  transcript in the last 5 minutes; `sess=` looks for a live session whose own status file
+  (`~/.claude/sessions/`) says `busy`, which also catches a session that is not in tmux.
 - **A save warning before a power-off.** A cold power-off loses the tmux server and every session
   in it. When one is pending, the add-on types a message into every Claude session asking it to
   save its state, and the daemon holds the power-off for the save window. A session that appears
@@ -20,10 +20,10 @@ Settings, in `/etc/server-autosleep/config` (all optional):
 | Key | Default | Meaning |
 |---|---|---|
 | `CLAUDE_ACTIVITY_IDLE` | `300` | Seconds a transcript turn counts for. `0` turns the first check off. |
-| `CLAUDE_EVENT_IDLE` | `600` | Seconds an activity-log event counts for. `0` turns the second check off. |
-| `CLAUDE_BUSY_MAX` | `21600` | A `busy` session file older than this no longer counts. |
+| `CLAUDE_SESSION_CHECK` | `1` | `0` turns the second check off. |
+| `CLAUDE_BUSY_MAX` | `3600` | A `busy` status older than this no longer counts. A session stopped at a question still says `busy`, so this is also how long an unanswered question can keep the machine up. |
 | `CLAUDE_USER_HOME` | empty | Whose `~/.claude` to read. Empty: every user who owns a tmux server. |
-| `CLAUDE_WARN_LEAD` | `600` | The daemon's save window (seconds) when the machine never suspended. |
+| `POWEROFF_WARN_LEAD` | `600` | The daemon's save window (seconds) when the machine never suspended. |
 | `ESCALATE_WARN_LEAD` | `120` | The daemon's save window after a sleep. |
 
 Both checks are left out while a save window is open: a warned session writes to its transcript,
