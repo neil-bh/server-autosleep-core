@@ -1,0 +1,14 @@
+[Unit]
+Description=Run dell-powerd every minute
+
+[Timer]
+# 60s (was 5min): the daemon must re-check a few times inside the ~2-min S5 escalation save-window
+# (ESCALATE_WARN_LEAD) so the poweroff lands on time and the status-bar countdown stays live. Also
+# makes the box react to going idle within a minute rather than up to five. Cheap: each run is a
+# lightweight signal check, and during S3 the (monotonic) timer is frozen so there's no wake churn.
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

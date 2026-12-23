@@ -1,0 +1,68 @@
+#!/bin/bash
+# dell-keepawake on [hours|inf] | off | status — manual "stay awake" override.
+# dell-powerd treats the flag as "busy" so the box will not auto-suspend/-poweroff.
+# Needed for DETACHED tmux / console / mosh jobs, which are NOT auto-detected.
+#
+# TTL: the flag now carries an EXPIRY epoch in the file. `on` defaults to a 12 h
+# horizon, after which dell-powerd auto-releases it (so a forgotten `on` can't
+# strand the box awake indefinitely). `on <hours>` sets a custom horizon;
+# `on inf` (or `on 0`) writes a never-expiring flag (use deliberately).
+#   on        -> 12 h
+#   on 8      -> 8 h
+#   on inf    -> no expiry
+F=/run/dell-power/keepawake
+DEFAULT_HOURS=12
+
+if [ "$(id -u)" != 0 ]; then
+  echo "dell-keepawake: must run as root (try: sudo dell-keepawake $*)"; exit 1
+fi
+
+# human-readable remaining time for an expiry epoch ("11h59m", "44m", or "∞")
+fmt_left() {
+  local exp="$1" now left
+  now=$(date +%s)
+  if [ "$exp" = "0" ]; then echo "∞"; return; fi
+  left=$(( exp - now ))
+  if [ "$left" -le 0 ]; then echo "expired"; return; fi
+  if   [ "$left" -ge 3600 ]; then echo "$(( left/3600 ))h$(( (left%3600)/60 ))m"
+  elif [ "$left" -ge 60   ]; then echo "$(( left/60 ))m"
+  else echo "${left}s"; fi
+}
+
+case "${1:-status}" in
+  on)
+    arg="${2:-$DEFAULT_HOURS}"
+    if [ "$arg" = "inf" ] || [ "$arg" = "0" ]; then
+      exp=0
+    else
+      # accept integer or decimal hours; fall back to default on garbage
+      case "$arg" in
+        ''|*[!0-9.]*) arg="$DEFAULT_HOURS";;
+      esac
+      exp=$(awk -v h="$arg" 'BEGIN{ printf "%d", systime() + h*3600 }')
+    fi
+    mkdir -p /run/dell-power && printf '%s\n' "$exp" > "$F"
+    if [ "$exp" = "0" ]; then
+      echo "keep-awake: ON (no expiry) — box will not auto-suspend until you run 'off'"
+    else
+      echo "keep-awake: ON — box held awake for $(fmt_left "$exp") (auto-releases at $(date -d "@$exp" '+%H:%M %d-%b'))"
+    fi
+    ;;
+  off)
+    rm -f "$F" && echo "keep-awake: OFF — auto power management resumes"
+    ;;
+  *)
+    if [ -e "$F" ]; then
+      exp=$(cat "$F" 2>/dev/null); case "$exp" in ''|*[!0-9]*) exp=0;; esac
+      left=$(fmt_left "$exp")
+      if [ "$left" = "expired" ]; then
+        echo "keep-awake: ON but EXPIRED (dell-powerd will clear it next cycle)"
+      else
+        echo "keep-awake: ON ($F) — $left remaining"
+      fi
+    else
+      echo "keep-awake: OFF"
+    fi
+    ;;
+esac
+echo "(note: the flag lives in /run tmpfs — it does NOT survive a reboot)"

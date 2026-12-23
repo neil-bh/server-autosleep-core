@@ -1,0 +1,111 @@
+#!/bin/bash
+# dell-power-statusline — compact power-state segment for the tmux status bar.
+# Reads the snapshot dell-powerd writes each cycle (/run/dell-power/status) plus the
+# live keep-awake flag, and renders ONE of four states:
+#
+#   ⏻ Awake Hold for 3h51m     a keep-awake hold is in force (time left)
+#   ⏻ Awake Hold ∞             a never-expiring hold
+#   ⏻ Idle 5m → S3 in 25m      idle, counting down to sleep
+#   ⏻ Busy                     something is keeping it awake
+#
+# Deliberately minimal: no nudges, no busy sub-types. `journalctl -t dell-powerd`
+# has the detail when you want the why.
+#
+# Usage (from tmux status-right):  #(/usr/local/bin/dell-power-statusline)
+#   Any argument is accepted and ignored (older configs passed #{client_activity}).
+#
+# COST: tmux re-runs status #() jobs on every per-second redraw (NOT gated by
+# status-interval), i.e. ~1x/second while a client is attached. To stay light we
+# self-throttle: the real work (file reads + date math) runs at most once per
+# CACHE_TTL seconds; in between we serve a cached render with a single stat + cat.
+# Output uses tmux #[...] style directives and ends with #[default].
+set -u
+
+STATUS=/run/dell-power/status
+KEEPAWAKE=/run/dell-power/keepawake
+LAST_ACTIVE=/run/dell-power/last_active
+CACHE="/tmp/.dell-power-statusline.${UID:-0}.cache"   # user-writable (/run/dell-power is root-owned)
+CACHE_TTL=10
+ICON='⏻'                                             # power symbol (U+23FB)
+
+now=$(date +%s)
+
+# fast path: serve a fresh cached render (best-effort; any miss just recomputes) -----
+if [ -r "$CACHE" ]; then
+  mt=$(stat -c %Y "$CACHE" 2>/dev/null || echo 0)
+  age=$(( now - mt ))
+  if [ "$age" -ge 0 ] && [ "$age" -lt "$CACHE_TTL" ]; then
+    cat "$CACHE"; exit 0
+  fi
+fi
+
+# integer-safe helpers ------------------------------------------------------
+is_int() { case "$1" in ''|*[!0-9]*) return 1;; *) return 0;; esac; }
+
+fmt() {  # seconds -> "11h59m" / "44m" / "30s"
+  local s=$1
+  is_int "$s" || { echo "?"; return; }
+  if   [ "$s" -ge 3600 ]; then echo "$(( s/3600 ))h$(( (s%3600)/60 ))m"
+  elif [ "$s" -ge 60   ]; then echo "$(( s/60 ))m"
+  else echo "${s}s"; fi
+}
+
+# compute() echoes the BARE coloured segment (no trailing separator), or nothing.
+# Each state renders as a BADGE (own dark bg + coloured fg) so it stays legible on the
+# green status bar; the caller appends #[default] to reset for the separator.
+compute() {
+  # --- awake hold (live flag; the authoritative "won't sleep" signal) ------
+  if [ -e "$KEEPAWAKE" ]; then
+    local raw left
+    raw=$(cat "$KEEPAWAKE" 2>/dev/null)
+    if [ "$raw" = "0" ]; then                        # "0" == deliberate never-expire hold
+      printf '%s' "#[bg=colour235,fg=colour214,bold] $ICON Awake Hold ∞ "
+    else
+      if is_int "$raw"; then left=$(( raw - now )); else left=0; fi
+      [ "$left" -lt 0 ] && left=0                    # expired but not yet swept
+      printf '%s' "#[bg=colour235,fg=colour214,bold] $ICON Awake Hold for $(fmt "$left") "
+    fi
+    return
+  fi
+
+  # --- snapshot ------------------------------------------------------------
+  # VERDICT|CODE|IDLE|KEEPAWAKE_EXPIRY|SUSPEND_IDLE|POWEROFF_IDLE|ARMED|TS|S5_ETA
+  local verdict="" suspend_idle=1800 s5_eta=-1 _x
+  if [ -r "$STATUS" ]; then
+    IFS='|' read -r verdict _x _x _x suspend_idle _x _x _x s5_eta < "$STATUS"
+  fi
+  is_int "$suspend_idle" || suspend_idle=1800
+  [ -z "$verdict" ] && return                        # no snapshot yet (fresh boot) -> stay quiet
+
+  # --- S5 escalation in progress (highest priority): the 2h re-check found it still idle and
+  #     it's counting down to a full cold boot. Amber like the hold, so it stands out. ---------
+  case "$s5_eta" in ''|*[!0-9-]*) s5_eta=-1;; esac
+  if [ "$s5_eta" -gt "$now" ]; then
+    printf '%s' "#[bg=colour130,fg=colour231,bold] $ICON → S5 (off) in $(fmt $(( s5_eta - now ))) "
+    return
+  fi
+
+  if [ "$verdict" = "IDLE" ]; then
+    # idle is derived live from last_active (the snapshot's own copy is up to a cycle stale)
+    local la idle
+    la=$(cut -d. -f1 < "$LAST_ACTIVE" 2>/dev/null)
+    if is_int "$la"; then idle=$(( now - la )); else idle=0; fi
+    [ "$idle" -lt 0 ] && idle=0
+    if [ "$idle" -lt "$suspend_idle" ]; then
+      printf '%s' "#[bg=colour235,fg=colour45,nobold] $ICON Idle $(fmt "$idle") → S3 in $(fmt $(( suspend_idle - idle ))) "
+    else
+      # past the S3 point, waiting on the daemon's next cycle to action it
+      printf '%s' "#[bg=colour235,fg=colour45,nobold] $ICON Idle $(fmt "$idle") "
+    fi
+    return
+  fi
+
+  printf '%s' "#[bg=colour235,fg=colour250,nobold] $ICON Busy "
+}
+
+seg=$(compute)
+# add the trailing " · " separator only when non-empty, so the bar stays flush when
+# there's no snapshot yet (fresh boot). Then cache atomically + print.
+if [ -n "$seg" ]; then final="${seg}#[default] · "; else final=""; fi
+printf '%s' "$final" > "$CACHE.tmp" 2>/dev/null && mv -f "$CACHE.tmp" "$CACHE" 2>/dev/null
+printf '%s' "$final"
