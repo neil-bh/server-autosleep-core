@@ -134,6 +134,31 @@ hold("on", "--as", "a"); hold("on", "--as", "b")
 hold("off", "--all")
 check("off --all with only named holds", files(), [])
 
+# ---- a hold file that is not a finite number, and a hold renewed while it is being expired
+import time as _t
+os.makedirs(holds_dir, exist_ok=True)
+for body in ("nan", "inf", "-inf"):
+    f_ = os.path.join(holds_dir, "odd")
+    with open(f_, "w") as fh:
+        fh.write(body)
+    os.utime(f_, (_t.time() - 2 * d.CFG["KEEPAWAKE_TTL"],) * 2)
+    e_ = d._hold_expiry(f_)
+    check(f"a hold file holding {body!r} has a bounded life, from its age", e_ is not None and 0 < e_ < _t.time(), True)
+    os.remove(f_)
+f_ = os.path.join(holds_dir, "renewed")
+with open(f_, "w") as fh:
+    fh.write("%d" % (_t.time() - 5))                        # expired when the daemon lists it...
+real_holds = d.holds
+def listed_then_renewed():
+    got = real_holds()
+    with open(f_, "w") as fh:
+        fh.write("%d" % (_t.time() + 3600))                 # ...renewed by `on` before it is removed
+    return got
+d.holds = listed_then_renewed
+owners = d.live_holds(_t.time()); d.holds = real_holds
+check("a hold renewed in the instant it expires is kept, and counts", (os.path.exists(f_), "renewed" in owners), (True, True))
+os.remove(f_)
+
 # ---- config: HOLDS_DIR follows STATE_DIR unless set
 d.CONFIG_DIR = conf
 d.load_config()
