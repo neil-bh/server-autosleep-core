@@ -54,6 +54,12 @@ check("...and the detail says which figure applied", detail.endswith(",tunnels=1
 check("a tunnel above the figure is in use", run(61, {1: 36, 2: 90000}, 60000)[0], 1)
 check("the tunnel figure never applies to a connection with a shell or command", run(61, {1: 15000, 2: 36}, 60000)[0], 1)
 check("a tunnel figure below the ordinary one is ignored", run(61, {1: 36, 2: 150}, 100)[0], 0)
+conns[3] = [3000, 300]; tunnel_pids.update({300, 301})
+check("a tunnel that has just connected is not use when the tunnel figure is set", run(0, {}, 60000)[0], 2)
+check("...but is, fail-safe, without the figure", run(0, {})[0], 3)
+conns[3][0] = 90000
+check("...and is when it has already carried more than the figure", run(0, {}, 60000)[0], 3)
+del conns[3]
 tunnel_pids.clear()
 check("with no tunnels the detail is the old text", run(61, {1: 36, 2: 36})[1], "0(conns=2,idle>=3600s=2,keepalive-only=2,>200B/60s=active)")
 

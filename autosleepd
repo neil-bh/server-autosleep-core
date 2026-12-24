@@ -297,7 +297,13 @@ def ssh_active_count(grace, active_bytes=None):
             if tunnel_bytes > active_bytes:
                 limit = tunnel_bytes
         p = prev.get(k) if isinstance(prev.get(k), dict) else None
-        if brx is None or p is None:
+        if tunnel and limit > active_bytes and brx is not None and p is None and brx <= limit:
+            # A forward-only connection seen for the first time that has received less than the
+            # tunnel figure in its whole life: a tunnel that has just (re)connected, as a laptop's
+            # does by itself when this machine wakes. Not use, so it must not cancel a power-off.
+            real = now - grace
+            quiet += 1
+        elif brx is None or p is None:
             real = now                      # unmeasurable or first sight -> fail-safe active
         else:
             dt = max(now - float(p.get("t", now)), 1.0)
