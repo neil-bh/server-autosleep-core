@@ -62,7 +62,7 @@ SAFETY MODEL
   is suppressed via `systemctl --no-wall poweroff`.
 """
 
-import json, os, re, time, subprocess, syslog, glob, stat
+import json, math, os, re, time, subprocess, syslog, glob, stat
 import socket
 
 # Where the config file, the 'armed' flag and the add-on credential files live. The environment
@@ -183,18 +183,32 @@ def arm_rtc(secs):
 def _ssh_state_file(): return os.path.join(CFG["STATE_DIR"], "ssh_activity")
 
 
-def _ssh_tunnel_only(pids):
+def _sshd_uid():
+    try:
+        import pwd
+        return pwd.getpwnam("sshd").pw_uid
+    except Exception:
+        return None
+
+def _ssh_tunnel_only(pids, proc="/proc"):
     """True when an SSH connection runs nothing on this machine: none of its sshd processes has a
-    child (no shell, no command, no scp), so all it can carry is forwarded ports. Anything we
+    child (no shell, no command, no scp), so all it can carry is forwarded ports. Only a
+    connection that has FINISHED logging in can be one: a login in progress (key exchange, a
+    password prompt) has no child yet either, so at least one of its sshd processes must run as
+    the logged-in user (not root, not the sshd user). A root login never qualifies. Anything we
     cannot read -> False, which leaves the connection on the ordinary, stricter test."""
     if not pids:
         return False
     try:
+        skip = {0, _sshd_uid()}
+        logged_in = False
         for pid in pids:
-            kids = open(f"/proc/{pid}/task/{pid}/children").read().split()
+            if os.stat(f"{proc}/{pid}").st_uid not in skip:
+                logged_in = True
+            kids = open(f"{proc}/{pid}/task/{pid}/children").read().split()
             if any(k not in pids for k in kids):
                 return False
-        return True
+        return logged_in
     except Exception:
         return False
 
@@ -242,8 +256,11 @@ def ssh_active_count(grace, active_bytes=None):
     so the right figure for a machine can be read from its own journal."""
     if active_bytes is None:
         active_bytes = CFG.get("SSH_ACTIVE_BYTES", 0)
-    out = subprocess.run(["ss", "-tinepH", "state", "established", "( sport = :22 )"],
-                         capture_output=True, text=True, timeout=5).stdout
+    r = subprocess.run(["ss", "-tinepH", "state", "established", "( sport = :22 )"],
+                       capture_output=True, text=True, timeout=5)
+    if r.returncode != 0:                      # an `ss` that failed says nothing about who is connected:
+        raise RuntimeError(f"ss exited {r.returncode}")   # the caller reads any error as busy
+    out = r.stdout
 
     # Pair each socket header line with the indented tcp_info line that follows it.
     socks = []          # (key, bytes_received|None, lastrcv_ms|None)
@@ -354,7 +371,10 @@ def _hold_expiry(f):
     if raw == "0":
         return 0.0                             # explicit no-expiry sentinel
     try:
-        return float(raw)
+        v = float(raw)
+        if not math.isfinite(v):               # 'nan' / 'inf' would never expire: treat as unparseable
+            raise ValueError(raw)
+        return v
     except ValueError:
         try:
             return os.path.getmtime(f) + CFG["KEEPAWAKE_TTL"]
@@ -396,6 +416,11 @@ def live_holds(now):
     owners = []
     for owner, f, e in holds():
         if e != 0.0 and now >= e:
+            e2 = _hold_expiry(f)               # read again: `on` may have renewed it this instant
+            if e2 is None or e2 == 0.0 or now < e2:
+                if e2 is not None:
+                    owners.append(owner)
+                continue
             rm_f(f)
             who = f" '{owner}'" if owner else ""
             log(f"keep-awake hold{who} expired (TTL reached) -> auto-released")

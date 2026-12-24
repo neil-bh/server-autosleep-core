@@ -24,7 +24,33 @@ def fake_ss(*a, **k):
     for ino, (b, pid) in conns.items():
         out += f'0 0 192.0.2.1:22 192.0.2.2:5{ino} users:(("sshd",pid={pid},fd=4),("sshd",pid={pid + 1},fd=4)) ino:{ino} sk:1\n'
         out += f"\t cubic bytes_received:{b} lastrcv:10\n"
-    return types.SimpleNamespace(stdout=out)
+    return types.SimpleNamespace(stdout=out, returncode=0)
+d.subprocess.run = fake_ss
+# The real process lookup, against a made-up /proc. Our own uid stands in for "the logged-in user".
+proc = os.path.join(root, "proc")
+def fake_proc(pid, kids, uid_skip=False):
+    os.makedirs(os.path.join(proc, str(pid), "task", str(pid)))
+    with open(os.path.join(proc, str(pid), "task", str(pid), "children"), "w") as f:
+        f.write(" ".join(kids))
+me = os.getuid()
+fake_proc(10, ["11"]); fake_proc(11, [])                 # logged in, nothing behind it
+fake_proc(20, ["21"]); fake_proc(21, ["99"])             # logged in, a shell behind it
+fake_proc(30, [])                                        # still logging in
+real = d._ssh_tunnel_only
+d._sshd_uid = lambda: None
+check("a logged-in connection with nothing behind it is a tunnel", real({"10", "11"}, proc), me != 0)
+check("a connection with a shell is not", real({"20", "21"}, proc), False)
+d._sshd_uid = lambda: me                                 # now every fake process looks like sshd's own
+check("a login in progress (no process as the user yet) is not a tunnel", real({"30"}, proc), False)
+check("...nor is anything we cannot tell is logged in", real({"10", "11"}, proc), False)
+check("a process we cannot read is not a tunnel", real({"777"}, proc), False)
+check("no process ids is not a tunnel", real(set(), proc), False)
+d.subprocess.run = lambda *a, **k: types.SimpleNamespace(stdout="", returncode=1)
+try:
+    d.ssh_active_count(60); got = "returned"
+except Exception:
+    got = "raised"
+check("ss failing is an error (the caller reads it as busy), never 'nobody connected'", got, "raised")
 d.subprocess.run = fake_ss
 d._ssh_tunnel_only = lambda pids: bool(pids) and pids <= {str(p) for p in tunnel_pids}
 

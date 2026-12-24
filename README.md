@@ -190,7 +190,7 @@ change takes effect within a minute.
 | `LOAD_THRESH` | `6.0` | 1-minute load average above which the machine is in use. |
 | `SSH_IDLE_GRACE` | `3600` | Seconds without real input after which an SSH connection stops counting. `0`: any open connection counts. |
 | `SSH_ACTIVE_BYTES` | `200` | Bytes a minute at or below which an SSH connection is treated as keepalive only. |
-| `SSH_TUNNEL_ACTIVE_BYTES` | `0` | The same figure for a connection that only forwards ports, with no shell or command behind it. Set it when a program polls through a tunnel all day and keeps the machine awake: the journal line shows `tunnels=` and `tunnel-max=`, the busiest tunnel's bytes a minute, so you can pick a figure above the idle polling. `0`: tunnels are judged like any other connection. |
+| `SSH_TUNNEL_ACTIVE_BYTES` | `0` | The same figure for a connection that only forwards ports, with no shell or command behind it. Set it when a program polls through a tunnel all day and keeps the machine awake: the journal line shows `tunnels=` and `tunnel-max=`, the busiest tunnel's bytes a minute, so you can pick a figure above the idle polling. `0`: tunnels are judged like any other connection. Mind the cost: typing through this machine as a jump host (`ssh -J`), or using an app over a forwarded port, is also a connection with nothing behind it, and reads as idle below the figure. Set a hold for that, or keep the figure low. |
 | `BROADCAST` | `1` | `0` turns off the line sent to every terminal. |
 | `SERVICE_TITLE` | `Server Auto Sleep` | The name at the start of that line. |
 | `HOST` | the hostname | The machine's name in messages and in what add-ons are told. |
