@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""test-ssh — the SSH "in use" test, against canned `ss` output: a keepalive-only link goes idle,
+typing keeps it active, and a forward-only connection is judged by SSH_TUNNEL_ACTIVE_BYTES when
+that is set. Nothing live is read: `ss`, the clock and the process lookup are all faked."""
+import importlib.machinery, importlib.util, os, shutil, sys, tempfile, types
+
+sys.dont_write_bytecode = True
+here = os.path.dirname(os.path.abspath(__file__))
+loader = importlib.machinery.SourceFileLoader("autosleepd", os.path.join(here, "..", "autosleepd"))
+d = importlib.util.module_from_spec(importlib.util.spec_from_loader("autosleepd", loader))
+loader.exec_module(d)
+fails = []
+def check(name, got, want):
+    if got != want:
+        fails.append(f"{name}: got {got!r}, want {want!r}")
+
+root = tempfile.mkdtemp(prefix="autosleep-ssh-")
+clock = [1000.0]
+d.time.time = lambda: clock[0]
+conns = {}            # ino -> [bytes_received, sshd pid]
+tunnel_pids = set()   # pids with nothing running behind them
+def fake_ss(*a, **k):
+    out = ""
+    for ino, (b, pid) in conns.items():
+        out += f'0 0 192.0.2.1:22 192.0.2.2:5{ino} users:(("sshd",pid={pid},fd=4),("sshd",pid={pid + 1},fd=4)) ino:{ino} sk:1\n'
+        out += f"\t cubic bytes_received:{b} lastrcv:10\n"
+    return types.SimpleNamespace(stdout=out)
+d.subprocess.run = fake_ss
+d._ssh_tunnel_only = lambda pids: bool(pids) and pids <= {str(p) for p in tunnel_pids}
+
+def run(minutes, per_min, tunnel_limit=0):
+    """Start fresh, then `minutes` one-minute polls with each connection receiving per_min[ino] bytes."""
+    shutil.rmtree(root, ignore_errors=True); os.mkdir(root)
+    d.CFG.update(STATE_DIR=root, SSH_ACTIVE_BYTES=200, SSH_TUNNEL_ACTIVE_BYTES=tunnel_limit)
+    r = d.ssh_active_count(3600)
+    for _ in range(minutes):
+        clock[0] += 60
+        for ino, n in per_min.items():
+            conns[ino][0] += n
+        r = d.ssh_active_count(3600)
+    return r
+
+conns.update({1: [0, 100], 2: [0, 200]}); tunnel_pids.update({200, 201})
+check("first sight of a connection is active (fail-safe)", run(0, {})[0], 2)
+check("keepalives only: both idle after the grace", run(61, {1: 36, 2: 36})[0], 0)
+check("...but not before it", run(59, {1: 36, 2: 36})[0], 2)
+check("typing in a shell keeps that connection active", run(61, {1: 900, 2: 36})[0], 1)
+n, detail = run(61, {1: 36, 2: 15000})
+check("no tunnel figure set: a polled tunnel counts as in use, as before", n, 1)
+check("...and the detail names the tunnel and its rate", detail, "1(conns=2,idle>=3600s=1,keepalive-only=1,>200B/60s=active,tunnels=1,tunnel-max=15000B/60s)")
+n, detail = run(61, {1: 36, 2: 15000}, 60000)
+check("tunnel figure set: a polled tunnel under it goes idle", n, 0)
+check("...and the detail says which figure applied", detail.endswith(",tunnels=1,tunnel-max=15000B/60s,tunnel>60000B/60s=active)"), True)
+check("a tunnel above the figure is in use", run(61, {1: 36, 2: 90000}, 60000)[0], 1)
+check("the tunnel figure never applies to a connection with a shell or command", run(61, {1: 15000, 2: 36}, 60000)[0], 1)
+check("a tunnel figure below the ordinary one is ignored", run(61, {1: 36, 2: 150}, 100)[0], 0)
+tunnel_pids.clear()
+check("with no tunnels the detail is the old text", run(61, {1: 36, 2: 36})[1], "0(conns=2,idle>=3600s=2,keepalive-only=2,>200B/60s=active)")
+
+# the real process lookup: a pid with no children is a tunnel; anything unreadable is not
+real = importlib.util.module_from_spec(importlib.util.spec_from_loader("autosleepd", loader)); loader.exec_module(real)
+check("lookup: no pids -> not a tunnel", real._ssh_tunnel_only(set()), False)
+check("lookup: an unreadable pid -> not a tunnel", real._ssh_tunnel_only({"999999999"}), False)
+check("lookup: this process, which has no children -> forward-only", real._ssh_tunnel_only({str(os.getpid())}), True)
+import subprocess
+kid = subprocess.Popen(["sleep", "5"])
+check("lookup: a process with a child -> not a tunnel", real._ssh_tunnel_only({str(os.getpid())}), False)
+kid.kill(); kid.wait()
+shutil.rmtree(root, ignore_errors=True)
+
+if fails:
+    print("test-ssh: FAIL")
+    for f in fails:
+        print("  " + f)
+    sys.exit(1)
+print("test-ssh: PASS")
