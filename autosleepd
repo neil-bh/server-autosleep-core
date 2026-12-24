@@ -83,6 +83,9 @@ CFG = {
     "SSH_IDLE_GRACE": 0,        # s with no REAL inbound traffic on an SSH conn (no keystroke/tunnel byte)
                                 # after which it stops counting as "in use". 0 == disabled: any inbound
                                 # SSH == busy. See ssh_active_count for what "real" means.
+    "SSH_TUNNEL_ACTIVE_BYTES": 0,   # the same test for a connection that only forwards ports (no shell or
+                                # command behind it): in use only above this many bytes per 60s. 0 == no
+                                # separate figure, tunnels are judged like any other connection.
     "SSH_ACTIVE_BYTES": 200,    # bytes received per 60s below which an SSH connection is treated as
                                 # carrying NOTHING BUT KEEPALIVE, and so does not refresh SSH_IDLE_GRACE.
                                 # Measured 2026-07-30 on a real laptop link: an idle session with
@@ -180,6 +183,21 @@ def arm_rtc(secs):
 def _ssh_state_file(): return os.path.join(CFG["STATE_DIR"], "ssh_activity")
 
 
+def _ssh_tunnel_only(pids):
+    """True when an SSH connection runs nothing on this machine: none of its sshd processes has a
+    child (no shell, no command, no scp), so all it can carry is forwarded ports. Anything we
+    cannot read -> False, which leaves the connection on the ordinary, stricter test."""
+    if not pids:
+        return False
+    try:
+        for pid in pids:
+            kids = open(f"/proc/{pid}/task/{pid}/children").read().split()
+            if any(k not in pids for k in kids):
+                return False
+        return True
+    except Exception:
+        return False
+
 def ssh_active_count(grace, active_bytes=None):
     """(active_connection_count, signal_str) for inbound SSH that should keep the box awake.
 
@@ -213,14 +231,23 @@ def ssh_active_count(grace, active_bytes=None):
     connection we cannot measure — no tcp_info line, unreadable counter, or simply not seen
     before — is kept ACTIVE. An unreadable/corrupt state file degrades to "all connections
     active" rather than letting the box sleep. Raises only if `ss` itself fails (-> caller
-    fail-safe busy)."""
+    fail-safe busy).
+
+    TUNNELS (SSH_TUNNEL_ACTIVE_BYTES, off at 0). A connection with no shell or command behind it
+    only forwards ports. A program polling through such a tunnel (an editor plug-in asking a
+    server for changes every few seconds, say) moves far more than a keepalive with nobody there,
+    so the volume test above reads it as in use for ever. With this key set, a forward-only
+    connection counts as in use only above that many bytes per 60s. Connections with a shell or a
+    command keep the ordinary threshold. The detail shows tunnels=N and the busiest one's rate,
+    so the right figure for a machine can be read from its own journal."""
     if active_bytes is None:
         active_bytes = CFG.get("SSH_ACTIVE_BYTES", 0)
-    out = subprocess.run(["ss", "-tineH", "state", "established", "( sport = :22 )"],
+    out = subprocess.run(["ss", "-tinepH", "state", "established", "( sport = :22 )"],
                          capture_output=True, text=True, timeout=5).stdout
 
     # Pair each socket header line with the indented tcp_info line that follows it.
     socks = []          # (key, bytes_received|None, lastrcv_ms|None)
+    pids = {}           # key -> the sshd process ids on that socket (root sees them; else none)
     key = None
     for line in out.splitlines():
         if not line:
@@ -230,6 +257,7 @@ def ssh_active_count(grace, active_bytes=None):
                 socks.append((key, None, None))         # header with no tcp_info -> unmeasurable
             m = re.search(r"\bino:(\d+)", line)          # stable per-socket identity across polls
             key = m.group(1) if m else f"anon{len(socks)}"
+            pids[key] = set(re.findall(r'\("sshd",pid=(\d+)', line))
         else:
             if key is None:
                 continue
@@ -259,8 +287,15 @@ def ssh_active_count(grace, active_bytes=None):
     except Exception:
         prev = {}               # unreadable -> every conn looks new -> all ACTIVE (fail-safe)
 
-    state, active, idle_n, quiet = {}, 0, 0, 0
+    tunnel_bytes = CFG.get("SSH_TUNNEL_ACTIVE_BYTES", 0)
+    state, active, idle_n, quiet, tunnels, tunnel_max = {}, 0, 0, 0, 0, 0
     for k, brx, lastrcv in socks:
+        limit = active_bytes
+        tunnel = _ssh_tunnel_only(pids.get(k))
+        if tunnel:
+            tunnels += 1
+            if tunnel_bytes > active_bytes:
+                limit = tunnel_bytes
         p = prev.get(k) if isinstance(prev.get(k), dict) else None
         if brx is None or p is None:
             real = now                      # unmeasurable or first sight -> fail-safe active
@@ -269,7 +304,9 @@ def ssh_active_count(grace, active_bytes=None):
             # A counter that went backwards means the inode was recycled onto a new socket;
             # treat it as new rather than as a huge negative delta.
             dbytes = brx - int(p.get("b", brx))
-            budget = active_bytes * (dt / 60.0)
+            budget = limit * (dt / 60.0)
+            if tunnel:
+                tunnel_max = max(tunnel_max, int(dbytes * 60.0 / dt))
             if dbytes < 0 or dbytes > budget:
                 real = now
             else:
@@ -287,8 +324,13 @@ def ssh_active_count(grace, active_bytes=None):
         write_ts(_ssh_state_file(), json.dumps(state))
     except Exception:
         pass                                # losing the stamp file only costs us one cautious cycle
+    tun = ""
+    if tunnels:                 # only when there is a forward-only connection: other lines are unchanged
+        tun = f",tunnels={tunnels},tunnel-max={tunnel_max}B/60s"
+        if tunnel_bytes > active_bytes:
+            tun += f",tunnel>{tunnel_bytes}B/60s=active"
     return active, (f"{active}(conns={conns},idle>={int(grace)}s={idle_n},"
-                    f"keepalive-only={quiet},>{active_bytes}B/60s=active)")
+                    f"keepalive-only={quiet},>{active_bytes}B/60s=active{tun})")
 
 def loadavg1():
     return float(open("/proc/loadavg").read().split()[0])
