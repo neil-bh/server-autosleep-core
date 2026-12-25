@@ -36,8 +36,8 @@ off completely, and a wake packet cold-boots it.
 ## Install
 
 ```bash
-git clone https://github.com/neil-bh/Server-Auto-Sleep.git
-cd Server-Auto-Sleep
+git clone https://github.com/neil-bh/server-autosleep-core.git
+cd server-autosleep-core
 sudo ./install.sh              # or: sudo ./install.sh --nic eno1
 ```
 
