@@ -28,6 +28,9 @@ def fresh():
         os.mkdir(os.path.join(base, sub), 0o755)
     d.CFG.update(CHECKS_DIR=os.path.join(base, "checks.d"), HOOKS_DIR=os.path.join(base, "hooks.d"),
                  STATE_DIR=os.path.join(base, "state"), ARMED_FILE=os.path.join(base, "armed"),
+                 HOLDS_DIR=os.path.join(base, "state", "holds"),           # never the live box's holds
+                 KEEPAWAKE_FILE=os.path.join(base, "state", "keepawake"),
+                 STATUS_FILE=os.path.join(base, "state", "status"),
                  PLUGIN_TIMEOUT=3, HOST="testhost")
     d._hooks_used = {}                               # each case is a new run of the daemon
     del logs[:]
