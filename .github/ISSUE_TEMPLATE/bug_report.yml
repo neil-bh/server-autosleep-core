@@ -1,0 +1,58 @@
+name: Bug report
+description: The daemon, an add-on, the installer or a command does not work as documented.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        This issue is public. Remove host names, IP and MAC addresses, user names, webhook addresses, keys and
+        tokens before you post, including from logs. Security problems go through SECURITY.md, not here.
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - It slept or powered off while in use
+        - It stays awake when idle
+        - It does not wake
+        - Holds (autosleep-hold)
+        - An add-on
+        - Your own check or hook
+        - Install or uninstall
+        - Status bar or autosleep-selfcheck
+        - Documentation
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Server Auto Sleep commit
+      description: The output of `git rev-parse --short HEAD` in the checkout you installed from.
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Linux distribution, and the machine or mainboard
+      description: For example Ubuntu 24.04, and the mainboard and network card if it is a wake problem.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected, and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Journal lines
+      description: The relevant lines of `journalctl -t autosleepd`, and the settings you changed. Replace names and addresses first.
+      render: text

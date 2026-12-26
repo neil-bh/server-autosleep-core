@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# test-overlay — the example overlay (examples/overlay) over this core, against a staged root.
+# Checks: it installs the PINNED commit and not the working tree; its config, checks and add-ons are
+# applied; it never arms or disarms; an earlier config, its network card and its mode survive; a bad pin,
+# card or add-on name changes nothing; a failure half way puts the earlier config back.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+unset $(git rev-parse --local-env-vars)      # run from a git hook, GIT_DIR would point at the real repository
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+fail=0
+bad() { echo "FAIL test-overlay: $1"; fail=1; }
+git_t() { git -C "$T/core" -c user.name=test -c user.email=test@example.com -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+
+# A core repository made from the files as they are now, with one commit to pin.
+mkdir "$T/core"
+git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do [ -f "$f" ] && printf '%s\0' "$f"; done \
+  | tar --null -T - -cf - | tar -x -C "$T/core"
+git -C "$T/core" init -q && git_t add -A && git_t commit -qm core || bad "could not make the test core"
+pin=$(git -C "$T/core" rev-parse HEAD)
+echo "echo UNCOMMITTED" >> "$T/core/autosleep-hold"
+
+cp -r examples/overlay "$T/mine"
+O="$T/mine/overlay"
+pin_to() { printf 'CORE_DIR=../core\nCORE_REF=%s\n' "$1" > "$O/CORE"; }
+run() { "$O/install.sh" --root "$1" >"$T/log" 2>&1; }
+pin_to "$pin"
+printf 'jellyfin   # films\nkuma' >> "$O/addons"               # a comment, and no newline at the end
+mkdir "$O/hooks.d"
+printf '#!/bin/sh\nexit 0\n' > "$O/hooks.d/50-mine"; chmod 755 "$O/hooks.d/50-mine"
+echo "notes" > "$O/checks.d/README.md"
+
+# a new machine
+cp "$O/config" "$T/config.plain"; echo "NIC=lo" >> "$O/config"  # lo: an interface every machine has
+R="$T/new"; E="$R/etc/server-autosleep"
+run "$R" || { bad "install.sh failed:"; cat "$T/log"; }
+cmp -s autosleepd "$R/usr/local/bin/autosleepd" || bad "autosleepd was not installed"
+grep -q UNCOMMITTED "$R/usr/local/bin/autosleep-hold" && bad "installed the working tree, not the pinned commit"
+cmp -s "$O/config" "$E/config" || bad "the overlay's config is not the installed one"
+[ -x "$E/checks.d/20-backup-running" ] && [ -x "$E/hooks.d/50-mine" ] || bad "the overlay's own plug-ins are missing"
+[ -f "$E/checks.d/README.md" ] && [ ! -x "$E/checks.d/README.md" ] || bad "a file that is not executable was made a check"
+[ -x "$E/checks.d/20-jellyfin" ] && [ -x "$E/hooks.d/50-kuma" ] || bad "an add-on was not enabled"
+[ ! -e "$E/armed" ] || bad "the overlay armed the machine"
+[ "$(cat "$R/usr/local/lib/server-autosleep/CORE_VERSION")" = "$pin" ] || bad "the pin was not recorded"
+
+# a machine that was set up by hand: armed, its own card, a private config with a key the overlay lacks
+cp "$T/config.plain" "$O/config"
+R="$T/old"; E="$R/etc/server-autosleep"; mkdir -p "$E"; touch "$E/armed"
+printf 'NIC=lo\nMY_KEY=keepme\n' > "$E/config"; chmod 600 "$E/config"
+run "$R" || { bad "install over an existing setup failed:"; cat "$T/log"; }
+grep -q 'does not have: MY_KEY' "$T/log" || bad "did not say which settings are dropped"
+run "$R" && run "$R" || bad "a repeated run failed"
+grep -q '^NIC=lo$' "$E/config" || bad "the installed network card was not kept"
+[ "$(stat -c %a "$E/config")" = 600 ] || bad "the config's mode was not kept"
+[ "$(cat "$E"/config.2* | grep -c '^MY_KEY=keepme')" = 1 ] || bad "the first config was lost, or kept more than once"
+[ -e "$E/armed" ] || bad "the overlay disarmed the machine"
+
+# mistakes that must change nothing
+before=$(cd "$R" && find . -type f -exec cksum {} + | sort)
+same() { [ "$(cd "$R" && find . -type f -exec cksum {} + | sort)" = "$before" ] || bad "$1 changed something"; }
+pin_to 0000000000000000000000000000000000000000; run "$R" && bad "a bad pin was accepted"; same "a bad pin"; pin_to "$pin"
+echo "NIC=nosuchcard0" >> "$O/config"; run "$R" && bad "a bad NIC was accepted"; same "a bad NIC"
+cp "$T/config.plain" "$O/config"
+cp "$O/addons" "$T/addons"; printf '\nnosuch\n' >> "$O/addons"; run "$R" && bad "a bad add-on name was accepted"; same "a bad add-on name"
+cp "$T/addons" "$O/addons"
+
+# the core's installer fails half way: the config that was live is live again
+sed -i '2i exit 7' "$T/core/install.sh" && git_t commit -qam broken && pin_to "$(git -C "$T/core" rev-parse HEAD)"
+echo "SUSPEND_IDLE=60" >> "$O/config"; cp -p "$E/config" "$T/live"
+run "$R" && bad "a failed core install was reported as done"
+cmp -s "$T/live" "$E/config" || bad "a failed install left the new config in place"
+
+[ "$fail" -eq 0 ] && echo "test-overlay: PASS"
+exit "$fail"

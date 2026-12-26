@@ -51,6 +51,7 @@ tools/test-addons || fail=1          # each bundled add-on, run by the real load
 tools/test-ssh || fail=1             # the SSH in-use test and the tunnel figure, against canned ss output
 tools/test-hold || fail=1            # holds belong to an owner: the real hold command, status line and daemon
 tools/test-install || fail=1         # install.sh and uninstall.sh against a staged root, never the live system
+tools/test-overlay || fail=1         # examples/overlay over this core, against a staged root
 [ "$fail" -eq 0 ] || { echo "check: FAIL"; exit 1; }
 
 tools/scrub-check || { echo "check: FAIL"; exit 1; }   # nothing private in a tracked file

@@ -1,0 +1,45 @@
+name: Feature or idea
+description: Propose a change, a new add-on or a signal that should count as "in use".
+title: "[idea] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for thinking about this. A check or hook of your own may already do it: see docs/CONTRACT.md.
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem you have
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What you would like to see
+    validations:
+      required: true
+  - type: dropdown
+    id: part
+    attributes:
+      label: Which part
+      options:
+        - What counts as in use
+        - Suspend, power-off and wake
+        - An add-on
+        - The plug-in contract
+        - Holds or the status bar
+        - Install
+        - Documentation
+        - Not sure
+  - type: textarea
+    id: contract
+    attributes:
+      label: Does it change the plug-in contract, a config key or an option?
+      description: Say which.
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Would you like to build it?
+      options:
+        - label: I would like to work on this myself
