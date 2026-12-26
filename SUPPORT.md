@@ -2,10 +2,11 @@
 
 - **A question or an idea:** start a thread in this repository's
   [Discussions](https://github.com/neil-bh/server-autosleep-core/discussions).
-- **Installing or using it:** the [README](README.md) has the install, the settings and the test ladder.
+- **Installing or using it:** [docs/INSTALL.md](docs/INSTALL.md) has the install and the test ladder,
+  [docs/CONFIGURATION.md](docs/CONFIGURATION.md) the settings, and the [README](README.md) lists every page.
 - **It never sleeps, or slept when it should not have:** `journalctl -t autosleepd` has one line a minute with the
   reason and the value of every signal. `autosleep-selfcheck` lists the sleeps, power-offs and wakes.
-- **It does not wake:** work through [Test before you arm](README.md#test-before-you-arm). The usual causes are a
+- **It does not wake:** work through [Test before you arm](docs/INSTALL.md#test-before-you-arm). The usual causes are a
   BIOS setting ("Wake-on-LAN", "deep sleep", "ErP") and a wireless card.
 - **Your own check or hook does not run:** [docs/CONTRACT.md](docs/CONTRACT.md) lists the reasons the daemon
   refuses one, and the journal names the file.

@@ -12,7 +12,7 @@ chose.
 ## How the core works
 
 A systemd timer runs `autosleepd` once a minute. It asks whether the machine is in use, and if it has been idle
-for long enough it suspends it and, if you allow it, later powers it off. The [README](../README.md#how-it-works)
+for long enough it suspends it and, if you allow it, later powers it off. The [How it works page](HOW-IT-WORKS.md)
 has the full picture. What matters here is where the core reads something from outside itself:
 
 | The core reads | From | When absent |
@@ -64,7 +64,7 @@ In the order that [the example's install script](../examples/overlay/overlay/ins
 
 **What an overlay must not overwrite:** the programs in `/usr/local/bin`, the systemd units and the files under
 `/usr/local/lib/server-autosleep`. The next install replaces them. It should not create the `armed` file either:
-arming is a decision for a person who has [tested the wake](../README.md#test-before-you-arm).
+arming is a decision for a person who has [tested the wake](INSTALL.md#test-before-you-arm).
 
 ## Example: the maintainer's own overlay
 
@@ -119,7 +119,7 @@ Then:
    journalctl -t autosleepd -f
    ```
 
-A first install only logs. Follow [Test before you arm](../README.md#test-before-you-arm) before you create the
+A first install only logs. Follow [Test before you arm](INSTALL.md#test-before-you-arm) before you create the
 `armed` file.
 
 Keep the overlay **private** if it holds host names, addresses or anything else about your systems, and keep keys out
