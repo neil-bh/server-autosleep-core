@@ -5,6 +5,6 @@
   "description": "Pause/resume the Uptime Kuma monitors of a box's services around its idle sleep/poweroff cycle (server-autosleep).",
   "bin": { "autosleep-kuma-suppress": "kuma-suppress.js" },
   "dependencies": {
-    "socket.io-client": "^4.7.5"
+    "socket.io-client": "^4.8.4"
   }
 }
