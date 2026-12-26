@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# test-overlay — the example overlay (examples/overlay) over this core, against a staged root.
+# Checks: it installs the PINNED commit and not the working tree; its config, checks and add-ons are
+# applied; it never arms; a second run keeps the old config aside; a bad pin changes nothing.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+fail=0
+bad() { echo "FAIL test-overlay: $1"; fail=1; }
+git_t() { git -C "$T/core" -c user.name=test -c user.email=test@example.com -c core.hooksPath=/dev/null "$@"; }
+
+# A core repository made from the files as they are now, with one commit to pin.
+mkdir "$T/core"
+git ls-files -co --exclude-standard -z | while IFS= read -r -d '' f; do [ -f "$f" ] && printf '%s\0' "$f"; done \
+  | tar --null -T - -cf - | tar -x -C "$T/core"
+git -C "$T/core" init -q && git_t add -A && git_t commit -qm core || bad "could not make the test core"
+pin=$(git -C "$T/core" rev-parse HEAD)
+echo "echo UNCOMMITTED" >> "$T/core/autosleep-hold"
+
+cp -r examples/overlay "$T/mine"
+printf 'CORE_DIR=../core\nCORE_REF=%s\n' "$pin" > "$T/mine/overlay/CORE"
+echo "NIC=lo" >> "$T/mine/overlay/config"                      # an interface every machine has
+echo "jellyfin" >> "$T/mine/overlay/addons"
+mkdir "$T/mine/overlay/hooks.d"
+printf '#!/bin/sh\nexit 0\n' > "$T/mine/overlay/hooks.d/50-mine"
+R="$T/root"; E="$R/etc/server-autosleep"
+
+"$T/mine/overlay/install.sh" --root "$R" >"$T/log" 2>&1 || { bad "install.sh failed:"; cat "$T/log"; }
+cmp -s autosleepd "$R/usr/local/bin/autosleepd" || bad "autosleepd was not installed"
+grep -q UNCOMMITTED "$R/usr/local/bin/autosleep-hold" && bad "installed the working tree, not the pinned commit"
+cmp -s "$T/mine/overlay/config" "$E/config" || bad "the overlay's config is not the installed one"
+[ -x "$E/checks.d/20-backup-running" ] && [ -x "$E/hooks.d/50-mine" ] || bad "the overlay's own plug-ins are missing"
+[ -x "$E/checks.d/20-jellyfin" ] || bad "the add-on was not enabled"
+[ ! -e "$E/armed" ] || bad "the overlay armed the machine"
+[ "$(cat "$R/usr/local/lib/server-autosleep/CORE_VERSION")" = "$pin" ] || bad "the pin was not recorded"
+
+# an armed machine stays armed, and an edited config is kept aside
+touch "$E/armed"; echo "SUSPEND_IDLE=60" >> "$E/config"
+"$T/mine/overlay/install.sh" --root "$R" >/dev/null 2>&1 || bad "the second run failed"
+[ -e "$E/armed" ] || bad "the second run disarmed the machine"
+grep -q '^SUSPEND_IDLE=60' "$E/config.previous" || bad "the earlier config was not kept"
+cmp -s "$T/mine/overlay/config" "$E/config" || bad "the second run did not restore the overlay's config"
+
+# a pin that does not exist changes nothing
+printf 'CORE_DIR=../core\nCORE_REF=%s\n' 0000000000000000000000000000000000000000 > "$T/mine/overlay/CORE"
+"$T/mine/overlay/install.sh" --root "$T/root2" >/dev/null 2>&1 && bad "a bad pin was accepted"
+[ ! -e "$T/root2" ] || bad "a bad pin left files behind"
+
+[ "$fail" -eq 0 ] && echo "test-overlay: PASS"
+exit "$fail"

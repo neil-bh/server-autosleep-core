@@ -1,0 +1,8 @@
+#!/bin/sh
+# Keeps the machine awake while a backup runs.
+if pgrep -x restic >/dev/null; then
+  echo "restic running"
+  exit 1
+fi
+echo "no backup"
+exit 0
