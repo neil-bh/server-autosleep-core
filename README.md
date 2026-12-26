@@ -56,7 +56,8 @@ stage on, a machine that stays idle for two more hours powers off completely, an
 
 This repository is the **core**: the whole product, with nothing in it that belongs to one person or one machine. Your
 settings, your own checks and hooks and your choice of add-ons can live in a small private repository on top of it, an
-**overlay**, which pins a core version and installs both together. You never need to fork the core.
+**overlay**, which pins a core version and installs both together. You never need to fork the core just to customise it,
+and you can still send improvements to the core by pull request while your overlay stays private.
 [docs/OVERLAY.md](docs/OVERLAY.md) explains how that works, shows what the maintainer's own overlay contains, and
 starts yours from a [working example](examples/overlay/).
 
