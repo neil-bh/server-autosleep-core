@@ -1,27 +1,75 @@
-# Server Auto Sleep
+<div align="center">
 
-Suspend an idle Linux server, power it off if it stays idle, and wake it with a Wake-on-LAN
-packet when you want it back.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/banner-dark.svg">
+  <img src="docs/images/banner-light.svg" alt="Server Auto Sleep: a yellow moon with two letters Z, and the words Your Linux server sleeps when nobody needs it" width="880">
+</picture>
 
-A home server that draws 100 W or more while nobody uses it is mostly heating the room. Server
-Auto Sleep suspends it after 30 idle minutes, so it draws a few watts and is back within seconds of
-a wake packet. If you turn the second stage on, a machine that stays idle for two more hours powers
-off completely, and a wake packet cold-boots it.
+**Suspend an idle Linux server, power it off if it stays idle, wake it on LAN, and warn Claude Code sessions first.**
 
-![The three power states: awake, suspended (S3) and powered off (S5). An idle machine suspends after 30 minutes. With power-off turned on, a clock alarm wakes it two hours later, and if it is still idle it powers off after a short save window. A Wake-on-LAN packet wakes it from either state.](docs/states.png)
+**[Try it log-only in five minutes](#quick-start)**
 
-- **It installs log-only.** Until you arm it, it only writes what it would have done to the journal.
-- **It suspends only, as installed.** Power-off is a setting you turn on after you have proved
-  that your hardware wakes from it.
-- **It never sleeps on doubt.** A built-in signal that cannot be read counts as "in use".
-- **It warns before a power-off.** Hooks are told, running Claude Code sessions can be asked to
-  save their work, and every terminal gets a line saying what is about to happen and why.
+[How it works](#how-it-works) &nbsp;|&nbsp;
+[Install](#install) &nbsp;|&nbsp;
+[Make it yours](#make-it-yours) &nbsp;|&nbsp;
+[Contribute](#contributing-and-community) &nbsp;|&nbsp;
+[Sponsor](https://github.com/sponsors/neil-bh)
+
+</div>
+
+## What it is, and why it exists
+
+A home server that draws 100 W or more while nobody uses it is mostly heating the room. Server Auto Sleep suspends it
+after 30 idle minutes, so it draws a few watts and is back within seconds of a wake packet. If you turn the second
+stage on, a machine that stays idle for two more hours powers off completely, and a wake packet cold-boots it.
+
+| | |
+|---|---|
+| **It installs log-only** | Until you arm it, it only writes what it would have done to the journal. |
+| **It suspends only, as installed** | Power-off is a setting you turn on after you have proved that your hardware wakes from it. |
+| **It never sleeps on doubt** | A built-in signal that cannot be read counts as "in use". |
+| **It warns before a power-off** | Hooks are told, running Claude Code sessions can be asked to save their work, and every terminal gets a line saying what is about to happen and why. |
+| **It is easy to extend** | A check or a hook is any small program in a folder, and four add-ons come with it. |
 
 > **Check your hardware first.** Whether a Wake-on-LAN packet wakes a machine depends on its BIOS
 > and its network card, and waking from power-off (S5) is less widely supported than waking from
 > suspend (S3). A machine that sleeps and cannot be woken needs someone to press its power button.
 > Follow [the test ladder](#test-before-you-arm) before you arm, and do the first tests with the
 > machine within reach.
+
+## How it works
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/how-it-works-dark.svg">
+  <img src="docs/images/how-it-works-light.svg" alt="Three steps: once a minute it asks whether the machine is in use; after 30 idle minutes it suspends; if you turn it on, a machine still idle two hours later powers off after a save window. A Wake-on-LAN packet brings it back." width="880">
+</picture>
+
+- A systemd timer runs the checks **once a minute**. Any sign of use keeps the machine awake:
+  [What counts as "in use"](#what-counts-as-in-use).
+- After 30 idle minutes it **suspends**. With power-off on, a clock alarm wakes it two hours later to look again, and
+  if it is still idle it **powers off** after a short save window: [How it decides](#how-it-decides).
+- **Any wake packet brings it back**: from another computer, a phone app, a router or Home Assistant.
+
+![The three power states: awake, suspended (S3) and powered off (S5). An idle machine suspends after 30 minutes. With power-off turned on, a clock alarm wakes it two hours later, and if it is still idle it powers off after a short save window. A Wake-on-LAN packet wakes it from either state.](docs/states.png)
+
+## Make it yours
+
+This repository is the **core**: the whole product, with nothing in it that belongs to one person or one machine. Your
+settings, your own checks and hooks and your choice of add-ons can live in a small private repository on top of it, an
+**overlay**, which pins a core version and installs both together. You never need to fork the core.
+[docs/OVERLAY.md](docs/OVERLAY.md) explains how that works, shows what the maintainer's own overlay contains, and
+starts yours from a [working example](examples/overlay/).
+
+## Quick start
+
+```bash
+git clone https://github.com/neil-bh/server-autosleep-core.git
+cd server-autosleep-core
+sudo ./install.sh              # installs log-only: nothing sleeps yet
+journalctl -t autosleepd -f    # one line a minute: in use or idle, why, and what it would have done
+```
+
+When you like what you see, follow [Test before you arm](#test-before-you-arm).
 
 ## What you need
 
@@ -282,16 +330,50 @@ stays switched on at the network card until the next boot.
 ## Development
 
 - `tools/check` is the gate: the syntax of every script and unit, the plug-in contract tests, the
-  add-on tests, an install and uninstall into a staged folder, and the scrub check. It never runs the daemon and never touches the live system.
+  add-on tests, an install and uninstall into a staged folder, the overlay example, and the scrub check. It never runs the daemon and never touches the live system.
 - `tools/scrub-check` fails if a tracked or staged file holds a private network address, a
   hardware address, a home directory, an email address, or a word from the local, untracked
   `.scrub-deny` list. `tools/scrub-check --all` also scans untracked files. Install it as a
   commit hook with `ln -s ../../tools/scrub-check .git/hooks/pre-commit`.
-- [docs/learnings.md](docs/learnings.md) records the bugs that shaped the design.
 - The diagrams are drawn as `docs/states.svg` and `docs/workflow.svg`. The README shows PNG copies,
   so they look the same whatever fonts the reader has. After editing one, render it again:
   `rsvg-convert -w 2360 docs/states.svg -o docs/states.png`.
 
+## Honest limits
+
+- **Your hardware decides whether it wakes.** Nothing here can fix a BIOS or a network card that ignores the packet.
+- **Wired networks only**, in practice: Wake-on-LAN almost never works over Wi-Fi.
+- **"Idle" is about input and load.** A quiet job that nobody is typing at reads as idle: set a hold or write a check.
+- **A power-off ends every running program.** The save window warns; it does not save anything for you.
+- **A wake packet has no password.** Anyone on your network can wake the machine.
+- **The tests never suspend anything.** The gate checks decisions; only your own test ladder proves sleep and wake.
+
+## Status and roadmap
+
+In daily use on the maintainer's own server. There is no numbered release yet: install from `main`, or pin a commit.
+Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+
+Possible later work, not promised, and all of it open to contributors:
+
+- numbered releases, and a distribution package;
+- add-ons for other media servers and services;
+- a list of hardware that is known to wake from suspend and from power-off.
+
+## Contributing and community
+
+Help is welcome, whatever its size, and a report that says which hardware woke is as useful as code. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md); please follow the [Code of Conduct](CODE_OF_CONDUCT.md). Questions go to
+[SUPPORT.md](SUPPORT.md) and Discussions, security reports to [SECURITY.md](SECURITY.md).
+
+## Support the project
+
+Server Auto Sleep is free and open source. If it saves you some electricity, you can
+[sponsor the project](https://github.com/sponsors/neil-bh) with the **Sponsor** button at the top of the page.
+Sponsoring is optional and changes nothing about what you can use. A star, a bug report or a kind word in Discussions
+helps as well.
+
 ## Licence
 
-MIT. See `LICENSE`.
+MIT: see [LICENSE](LICENSE). &copy; One Development and Server Auto Sleep contributors. Maintained by One Development.
+Server Auto Sleep is not affiliated with, endorsed by or sponsored by Anthropic, Jellyfin, Home Assistant or Uptime
+Kuma; those names are used only to describe what it works with, and belong to their owners.

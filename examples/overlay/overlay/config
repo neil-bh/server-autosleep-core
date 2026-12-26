@@ -1,0 +1,14 @@
+# Your settings: this file replaces /etc/server-autosleep/config each time overlay/install.sh runs.
+# Every key is in the core's README under "Settings". A key you leave out gets the daemon's built-in
+# default, which for SSH_IDLE_GRACE and ESCALATE_GRACE is not the figure a plain install writes: keep them.
+# Add NIC=<interface> to name the wake-up network card; without it the default route's card is used.
+SUSPEND_IDLE=1800
+RESUME_GRACE=900
+LOAD_THRESH=6.0
+SSH_IDLE_GRACE=3600
+# Power-off stays off until you have proved that this machine wakes from it (then: 10800).
+POWEROFF_IDLE=0
+ESCALATE_AFTER=7200
+ESCALATE_GRACE=0
+ESCALATE_WARN_LEAD=120
+POWEROFF_WARN_LEAD=600
