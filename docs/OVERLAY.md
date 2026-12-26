@@ -51,13 +51,13 @@ In the order that [the example's install script](../examples/overlay/overlay/ins
 
 1. **Pin and export.** The overlay names a core commit. The script exports exactly that commit to a temporary folder
    and installs from there, so uncommitted edits, or a core checkout that somebody updated, never reach the machine.
-2. **Overwrite the settings.** The overlay's `config` becomes `/etc/server-autosleep/config`, and the earlier file is
-   kept as `config.previous`. It goes in before the core's own installer runs, because that installer never rewrites
-   an existing config: it only adds the network card (`NIC`) when the file does not name one. A key you leave out
-   gets the daemon's built-in default.
+2. **Overwrite the settings.** The overlay's `config` becomes `/etc/server-autosleep/config`. An earlier file that
+   differs is kept beside it under a dated name, the script names the settings you are dropping, and a failure later on
+   puts the earlier file back. If your `config` names no network card (`NIC`), the one already installed is kept. Any
+   other key you leave out gets the daemon's built-in default.
 3. **Install the core** with its own `install.sh`: programs, systemd units and the bundled add-ons, all off.
 4. **Add on.** The add-ons you listed are enabled, then your own checks and hooks are copied into `checks.d/` and
-   `hooks.d/`. They must be copies, not links: the daemon refuses a symbolic link, and any file that someone other
+   `hooks.d/`; only the executable ones are run. They must be copies, not links: the daemon refuses a symbolic link, and any file that someone other
    than root could change. Files run in name order. A check can add a reason to stay awake; it cannot overrule a
    built-in one. To replace a bundled check, switch the original off (leave its add-on out, or use its setting) and
    add yours under a name of its own.
@@ -84,8 +84,9 @@ a model for yours:
 Keys are not in it. The Jellyfin key, the Uptime Kuma login and the webhook address exist only on the machine, and the
 installer says which ones to add by hand.
 
-The example in this repository differs in two ways that suit a new overlay better: the pin has a file of its own, and
-the config is overwritten on every install, so the repository is always the truth.
+The example in this repository differs in three ways. The pin has a file of its own, and the config is overwritten on
+every install, so the repository is always the truth. And it does not disarm a machine whose Wake-on-LAN is off at the
+card: the core's installer prints a warning if it could not switch it on, so read what it says.
 
 ## Start your own overlay
 
