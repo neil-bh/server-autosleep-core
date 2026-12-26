@@ -335,7 +335,6 @@ stays switched on at the network card until the next boot.
   hardware address, a home directory, an email address, or a word from the local, untracked
   `.scrub-deny` list. `tools/scrub-check --all` also scans untracked files. Install it as a
   commit hook with `ln -s ../../tools/scrub-check .git/hooks/pre-commit`.
-- [docs/learnings.md](docs/learnings.md) records the bugs that shaped the design.
 - The diagrams are drawn as `docs/states.svg` and `docs/workflow.svg`. The README shows PNG copies,
   so they look the same whatever fonts the reader has. After editing one, render it again:
   `rsvg-convert -w 2360 docs/states.svg -o docs/states.png`.

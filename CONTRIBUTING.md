@@ -44,8 +44,8 @@ address. Run it on every commit with `ln -s ../../tools/scrub-check .git/hooks/p
 
 - **Doubt means in use.** A built-in signal that cannot be read must keep the machine awake.
 - A change to what [docs/CONTRACT.md](docs/CONTRACT.md) promises is a new contract version.
-- Read [docs/learnings.md](docs/learnings.md) before you change how a signal is read: several odd-looking rules
-  are there because the obvious one failed.
+- Read the comments around a signal before you change how it is read: several odd-looking rules are there because the
+  obvious one failed.
 - Never commit keys, tokens or other secrets, and never a real host name or address in a test.
 
 ## Licence of contributions
