@@ -14,5 +14,6 @@ install from `main`, or from a commit you choose.
 
 ### Changed
 
-- The README opens with a quick start, and has sections on overlays, limits and contributing.
+- The README is one short page with a real screenshot. The install, usage, settings and how-it-works text moved to
+  pages under [docs/](docs/), unchanged, with screenshots of real output.
 - The copyright line names One Development and the project's contributors.
