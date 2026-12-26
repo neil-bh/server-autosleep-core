@@ -182,6 +182,6 @@ if [ "$WOL_OK" = 0 ]; then
 fi
 echo "DONE — server-autosleep is installed and ${MODE}."
 echo "  watch:   journalctl -t autosleepd -f"
-echo "  arm:     sudo touch $ETC/armed     (only after a wake from S3 is proven; see README.md)"
+echo "  arm:     sudo touch $ETC/armed     (only after a wake from S3 is proven; see docs/INSTALL.md)"
 echo "  disarm:  sudo rm $ETC/armed"
-echo "  hold:    sudo autosleep-hold on|off|status   (one hold per owner; see the README)"
+echo "  hold:    sudo autosleep-hold on|off|status   (one hold per owner; see docs/USAGE.md)"

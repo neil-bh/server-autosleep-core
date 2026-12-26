@@ -12,7 +12,7 @@ chose.
 ## How the core works
 
 A systemd timer runs `autosleepd` once a minute. It asks whether the machine is in use, and if it has been idle
-for long enough it suspends it and, if you allow it, later powers it off. The [README](../README.md#how-it-works)
+for long enough it suspends it and, if you allow it, later powers it off. The [How it works page](HOW-IT-WORKS.md)
 has the full picture. What matters here is where the core reads something from outside itself:
 
 | The core reads | From | When absent |
@@ -64,7 +64,7 @@ In the order that [the example's install script](../examples/overlay/overlay/ins
 
 **What an overlay must not overwrite:** the programs in `/usr/local/bin`, the systemd units and the files under
 `/usr/local/lib/server-autosleep`. The next install replaces them. It should not create the `armed` file either:
-arming is a decision for a person who has [tested the wake](../README.md#test-before-you-arm).
+arming is a decision for a person who has [tested the wake](INSTALL.md#test-before-you-arm).
 
 ## Example: the maintainer's own overlay
 
@@ -119,7 +119,7 @@ Then:
    journalctl -t autosleepd -f
    ```
 
-A first install only logs. Follow [Test before you arm](../README.md#test-before-you-arm) before you create the
+A first install only logs. Follow [Test before you arm](INSTALL.md#test-before-you-arm) before you create the
 `armed` file.
 
 Keep the overlay **private** if it holds host names, addresses or anything else about your systems, and keep keys out
@@ -139,3 +139,33 @@ on the machine.
 
 A check, hook or add-on that you take out of the overlay stays installed until you remove it: delete the file from
 `/etc/server-autosleep/checks.d/` or `hooks.d/`, or run `sudo autosleep-addon disable NAME`.
+
+## Contributing to the core while keeping your overlay private
+
+Having an overlay does not stop you contributing, and contributing never exposes your overlay. The two live in
+separate repositories, and a pull request to the core contains core files only.
+
+**Which repository does a change belong in?**
+
+| The change | Where it goes |
+|---|---|
+| A fix or feature anyone running the product would want | the core, by pull request |
+| A new setting, hook or extension point your overlay needs | the core, by pull request, so every overlay can use it |
+| Your addresses, names, branding, choices and small personal commands | your overlay |
+
+A quick test: if the change names your machine, your people or your accounts, it is overlay. If a stranger would
+benefit from it, it is core.
+
+**How to work on a core change with your overlay in place**
+
+1. Fork the core on GitHub and make a branch in your fork.
+2. Point your overlay's pin at a commit on that branch, run your install script, and use the change on your own setup.
+3. Run the core's own checks against the plain core, with no overlay applied, as [CONTRIBUTING.md](../CONTRIBUTING.md)
+   describes. A change must work for someone who has no overlay at all.
+4. Open the pull request from your fork. Leave your overlay out of it: describe your use case in words, without your
+   host names or other private values.
+5. When it is merged, move your pin to the merged commit on the upstream core and install again. Your overlay is back
+   on the public core, now with your change in it.
+
+If the core is missing something your overlay needs, please do not patch your copy of the core: local patches are lost
+at the next update. Open an issue or a pull request for the extension point instead.
