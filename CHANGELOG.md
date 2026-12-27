@@ -17,3 +17,8 @@ install from `main`, or from a commit you choose.
 - The README is one short page with a real screenshot. The install, usage, settings and how-it-works text moved to
   pages under [docs/](docs/), unchanged, with screenshots of real output.
 - The copyright line names One Development and the project's contributors.
+
+### Fixed
+
+- The installer copies the Uptime Kuma add-on's `package-lock.json` too, so npm installs the exact versions that were
+  tested instead of the newest ones allowed.

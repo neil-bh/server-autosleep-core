@@ -141,8 +141,10 @@ for n in $(AUTOSLEEP_ADDONS_DIR="$LIB/addons" AUTOSLEEP_CONFIG_DIR="$ETC" "$SRC/
 done
 
 # The Uptime Kuma add-on's helper (Node). Installed either way; it does nothing without kuma.conf.
-install -m 0644 "$SRC/addons/kuma/package.json"     "$LIB/package.json"
-install -m 0644 "$SRC/addons/kuma/kuma-suppress.js" "$LIB/kuma-suppress.js"
+# The lock file goes with it, so npm installs the exact versions this commit was tested with.
+install -m 0644 "$SRC/addons/kuma/package.json"      "$LIB/package.json"
+install -m 0644 "$SRC/addons/kuma/package-lock.json" "$LIB/package-lock.json"
+install -m 0644 "$SRC/addons/kuma/kuma-suppress.js"  "$LIB/kuma-suppress.js"
 if [ -n "$ROOT" ]; then
   echo "  (staged: npm install not run)"
 elif command -v npm >/dev/null 2>&1; then
