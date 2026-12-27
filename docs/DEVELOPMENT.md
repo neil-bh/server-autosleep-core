@@ -18,11 +18,11 @@ The gate, the scrub check, the diagrams, and where the project stands.
 
 ## Status and roadmap
 
-In daily use on the maintainer's own server. There is no numbered release yet: install from `main`, or pin a commit.
+In daily use on the maintainer's own server. Releases are source only: install from a tag, or pin a commit.
 Changes are listed in [CHANGELOG.md](../CHANGELOG.md).
 
 Possible later work, not promised, and all of it open to contributors:
 
-- numbered releases, and a distribution package;
+- a distribution package;
 - add-ons for other media servers and services;
 - a list of hardware that is known to wake from suspend and from power-off.
