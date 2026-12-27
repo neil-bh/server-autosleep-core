@@ -17,6 +17,9 @@ E="$T/etc/server-autosleep"
 grep -qE '^POWEROFF_IDLE=0([[:space:]]|$)' "$E/config" || bad "a new config is not suspend-only (POWEROFF_IDLE=0)"
 grep -qE '^NIC=lo([[:space:]]|$)' "$E/config" || bad "NIC not written to the config"
 [ ! -e "$E/armed" ] || bad "a new install is armed"
+for f in package.json package-lock.json; do   # without the lock file npm picks versions nobody tested
+  cmp -s "addons/kuma/$f" "$T/usr/local/lib/server-autosleep/$f" || bad "the Uptime Kuma add-on's $f not staged"
+done
 
 # what a user adds afterwards
 touch "$E/armed"
